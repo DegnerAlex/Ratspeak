@@ -76,21 +76,16 @@ var _channelsHistoryEpoch = 0;
 var _channelsRoomIndexRequestSeq = 0;
 var _channelsUnreadRequestSeq = 0;
 var _channelsRenderedRoomKey = '';
-var _channelsHubSwitcherDismiss = null;
-var _channelsMemberDetailDismiss = null;
-var _channelsHubPulseTimer = null;
 var _channelsObservedMembersByRoom = {};
 var _channelsMemberContinuityTimer = null;
-var _channelsPublicConsent = {
-    loaded: false,
-    acceptedVersion: 0,
-    requiredVersion: 1
-};
-var _channelsPublicConsentLoadPromise = null;
-var _channelsPublicConsentPromptPromise = null;
+var _channelsPublicConsentPromise = null;
 var _channelsBlockedAddresses = {};
 var _channelsBlockedLoadPromise = null;
-var CHANNEL_HUB_PULSE_INTERVAL_MS = 60 * 1000;
+var _channelsSeenNetwork = null;
+var _channelsOnlineSince = 0;
+var _channelsListenTimer = null;
+// A hub hosted with the default interval announces within this window.
+var CHANNEL_HUB_LISTEN_WINDOW_MS = 15 * 60 * 1000;
 var CHANNEL_MEMBER_CONTINUITY_MS = 60 * 1000;
 var CHANNEL_MESSAGE_GROUP_WINDOW_MS = 5 * 60 * 1000;
 var CHANNEL_HISTORY_PAGE_SIZE = 100;
@@ -118,200 +113,33 @@ function _channelsIsConnecting() {
         channelsSnapshot.phase === 'reconnecting';
 }
 
-function _channelsApplyPublicConsentSettings(data) {
-    if (!data) return;
-    if (data.public_channel_consent_required_version !== undefined) {
-        _channelsPublicConsent.requiredVersion = Math.max(
-            1,
-            parseInt(data.public_channel_consent_required_version, 10) || 1
-        );
-    }
-    if (data.public_channel_consent_version !== undefined) {
-        _channelsPublicConsent.acceptedVersion = Math.max(
-            0,
-            parseInt(data.public_channel_consent_version, 10) || 0
-        );
-    }
-    _channelsPublicConsent.loaded = true;
-}
-
-function _channelsHasPublicConsent() {
-    return _channelsPublicConsent.loaded &&
-        _channelsPublicConsent.acceptedVersion === _channelsPublicConsent.requiredVersion;
-}
-
-function _channelsLoadPublicConsent() {
-    if (_channelsPublicConsent.loaded) return Promise.resolve(_channelsPublicConsent);
-    if (_channelsPublicConsentLoadPromise) return _channelsPublicConsentLoadPromise;
-    _channelsPublicConsentLoadPromise = RS.invoke('api_app_settings').then(function(data) {
-        _channelsApplyPublicConsentSettings(data);
-        return _channelsPublicConsent;
-    }).finally(function() {
-        _channelsPublicConsentLoadPromise = null;
-    });
-    return _channelsPublicConsentLoadPromise;
-}
-
-function _channelsPublicConsentLink(label, documentId) {
-    var button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'channel-consent-policy-link';
-    button.textContent = label;
-    button.addEventListener('click', function(event) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!RS.legal || typeof RS.legal.open !== 'function' || !RS.legal.open(documentId)) {
-            if (typeof showToast === 'function') {
-                showToast('This document could not be opened.', 'toast-error', 5000);
-            }
-        }
-    });
-    return button;
-}
-
-function _channelsShowPublicConsent() {
-    if (_channelsHasPublicConsent()) return Promise.resolve(true);
-    if (_channelsPublicConsentPromptPromise) return _channelsPublicConsentPromptPromise;
-    if (typeof _rsBuildSheet !== 'function') return Promise.resolve(false);
-
-    _channelsPublicConsentPromptPromise = new Promise(function(resolve) {
-        var built = _rsBuildSheet({ title: 'Public channels' }, function(value) {
-            _channelsPublicConsentPromptPromise = null;
-            resolve(value === true);
-        });
-        built.sheet.classList.add('channel-consent-sheet');
-
-        var intro = document.createElement('p');
-        intro.className = 'channel-consent-intro';
-        intro.textContent = 'Public channels are shared spaces hosted by Ratspeak or independent operators.';
-        built.body.appendChild(intro);
-
-        var facts = document.createElement('div');
-        facts.className = 'channel-consent-facts';
-        [
-            ['hub', 'Independent operators', 'Unless marked official, a hub is run and moderated by someone else. Ratspeak may not be able to remove its content.'],
-            ['privacy', 'Different privacy', 'A hub can read and relay channel messages. Direct-message encryption does not apply.'],
-            ['controls', 'Your controls', 'You can block participants, report content, and leave a hub at any time.']
-        ].forEach(function(fact) {
-            var item = document.createElement('div');
-            item.className = 'channel-consent-fact';
-            var icon = document.createElement('span');
-            icon.className = 'channel-consent-fact-icon';
-            icon.setAttribute('aria-hidden', 'true');
-            icon.dataset.icon = fact[0];
-            if (fact[0] === 'hub') {
-                icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 20h16M6 20V9l6-5 6 5v11M9 13h6M9 16h6"/></svg>';
-            } else if (fact[0] === 'privacy') {
-                icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.5 3 7.8 7.5 9.5 4.5-1.7 7.5-5 7.5-9.5V6L12 3Z"/><path d="M9 12h6"/></svg>';
-            } else {
-                icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z"/><path d="m8.5 12 2.2 2.2 4.8-5"/></svg>';
-            }
-            var text = document.createElement('span');
-            text.className = 'channel-consent-fact-copy';
-            var title = document.createElement('strong');
-            title.textContent = fact[1];
-            var copy = document.createElement('span');
-            copy.textContent = fact[2];
-            text.appendChild(title);
-            text.appendChild(copy);
-            item.appendChild(icon);
-            item.appendChild(text);
-            facts.appendChild(item);
-        });
-        built.body.appendChild(facts);
-
-        var acknowledgements = document.createElement('div');
-        acknowledgements.className = 'channel-consent-acknowledgements';
-        function acknowledgement(labelText) {
-            var label = document.createElement('label');
-            label.className = 'channel-consent-check';
-            var input = document.createElement('input');
-            input.type = 'checkbox';
-            var copy = document.createElement('span');
-            copy.textContent = labelText;
-            label.appendChild(input);
-            label.appendChild(copy);
-            acknowledgements.appendChild(label);
-            return input;
-        }
-        var adult = acknowledgement('I am 18 or older.');
-        var independent = acknowledgement('I understand that public channels may contain content from people Ratspeak does not control.');
-        built.body.appendChild(acknowledgements);
-
-        var agreement = document.createElement('p');
-        agreement.className = 'channel-consent-agreement';
-        agreement.textContent = 'By continuing, you agree to the Terms and Community Guidelines.';
-        built.body.appendChild(agreement);
-
-        var policies = document.createElement('div');
-        policies.className = 'channel-consent-policies';
-        [
-            ['Privacy', 'privacy'],
-            ['Terms', 'terms'],
-            ['Guidelines', 'guidelines'],
-            ['Support', 'support']
-        ].forEach(function(policy, index) {
-            if (index > 0) {
-                var separator = document.createElement('span');
-                separator.className = 'channel-consent-policy-separator';
-                separator.setAttribute('aria-hidden', 'true');
-                separator.textContent = '·';
-                policies.appendChild(separator);
-            }
-            policies.appendChild(_channelsPublicConsentLink(policy[0], policy[1]));
-        });
-        built.body.appendChild(policies);
-
-        var error = document.createElement('div');
-        error.className = 'channel-sheet-error';
-        error.setAttribute('aria-live', 'polite');
-        built.body.appendChild(error);
-
-        var cancel = document.createElement('button');
-        cancel.type = 'button';
-        cancel.className = 'nr-btn nr-btn-secondary';
-        cancel.textContent = 'Not now';
-        cancel.addEventListener('click', function() { built.dismiss(false); });
-        var continueButton = document.createElement('button');
-        continueButton.type = 'button';
-        continueButton.className = 'nr-btn nr-btn-primary';
-        continueButton.textContent = 'Continue';
-        continueButton.disabled = true;
-        function syncContinue() {
-            continueButton.disabled = !(adult.checked && independent.checked);
-            error.textContent = '';
-        }
-        adult.addEventListener('change', syncContinue);
-        independent.addEventListener('change', syncContinue);
-        continueButton.addEventListener('click', function() {
-            if (!adult.checked || !independent.checked) return;
-            continueButton.disabled = true;
-            continueButton.textContent = 'Saving\u2026';
-            RS.invoke('accept_public_channel_consent', {
-                version: _channelsPublicConsent.requiredVersion,
-                adultConfirmed: adult.checked,
-                independentHubsUnderstood: independent.checked,
-                policiesAccepted: true
-            }).then(function(data) {
-                _channelsApplyPublicConsentSettings(data);
-                built.dismiss(true);
-            }).catch(function(err) {
-                error.textContent = (err && err.message) || 'Could not save this acknowledgement.';
-                continueButton.textContent = 'Continue';
-                syncContinue();
-            });
-        });
-        built.footer.appendChild(cancel);
-        built.footer.appendChild(continueButton);
-        _channelsPresentSheet(built, adult);
-    });
-    return _channelsPublicConsentPromptPromise;
+// The host records an acknowledgement before public channels. This app's first-run agreement (a
+// browser's own, under Web access) covers it, so it is recorded here once that agreement stands,
+// again whenever the host requires a newer version, and never shown.
+function _channelsAppAgreementAccepted() {
+    return !!(RS.welcome && typeof RS.welcome.agreementDue === 'function' &&
+        RS.welcome.agreementDue() === '');
 }
 
 function _channelsEnsurePublicConsent() {
-    return _channelsLoadPublicConsent().then(function() {
-        return _channelsHasPublicConsent() ? true : _channelsShowPublicConsent();
+    if (_channelsPublicConsentPromise) return _channelsPublicConsentPromise;
+    _channelsPublicConsentPromise = RS.invoke('api_app_settings').then(function(data) {
+        var required = parseInt(data && data.public_channel_consent_required_version, 10) || 0;
+        var recorded = parseInt(data && data.public_channel_consent_version, 10) || 0;
+        if (required > 0 && recorded === required) return true;
+        if (required < 1 || !_channelsAppAgreementAccepted()) return false;
+        return RS.invoke('accept_public_channel_consent', {
+            version: required,
+            adultConfirmed: true,
+            independentHubsUnderstood: true,
+            policiesAccepted: true
+        }).then(function(reply) {
+            return parseInt(reply && reply.public_channel_consent_version, 10) === required;
+        });
+    }).finally(function() {
+        _channelsPublicConsentPromise = null;
     });
+    return _channelsPublicConsentPromise;
 }
 
 function _channelsApplyBlockedContacts(rows) {
@@ -465,19 +293,57 @@ function _channelsInsertComposerText(value) {
     return true;
 }
 
+// Reply: the quoted line waits in the composer's preview and leads the message when it is sent.
+var _channelsReply = null;
+
 function _channelsInsertQuote(item, authorText) {
     var input = _channelsEl('channel-message-input');
-    if (!input || !item) return false;
+    if (!input || !item || !_channelsCanCompose()) return false;
     var body = String(item.text || '').replace(/\s+/g, ' ').trim();
     if (!body) return false;
     var author = String(authorText || 'Channel member').replace(/\s+/g, ' ').trim();
     var quote = item.kind === 'action'
         ? '> * ' + author + ' ' + body
         : '> ' + author + ': ' + body;
-    quote = _channelsUtf8Truncate(quote, Math.min(200, _channelsMessageLimit()));
-    var start = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
-    var needsLineBreak = start > 0 && input.value.charAt(start - 1) !== '\n';
-    return _channelsInsertComposerText((needsLineBreak ? '\n' : '') + quote + '\n\n');
+    _channelsReply = {
+        room: channelsActiveRoom,
+        author: author,
+        text: body,
+        quote: _channelsUtf8Truncate(quote, Math.min(200, _channelsMessageLimit()))
+    };
+    _channelsRenderReplyPreview();
+    _channelsUpdateComposer();
+    if (typeof RS !== 'undefined' && RS.composer && typeof RS.composer.focusWithoutScroll === 'function') {
+        RS.composer.focusWithoutScroll(input);
+    } else if (input.focus) {
+        input.focus();
+    }
+    return true;
+}
+
+function _channelsClearReply() {
+    if (!_channelsReply) return;
+    _channelsReply = null;
+    _channelsRenderReplyPreview();
+    _channelsUpdateComposer();
+}
+
+function _channelsRenderReplyPreview() {
+    var preview = _channelsEl('channel-reply-preview');
+    if (!preview) return;
+    var reply = _channelsReply && _channelsReply.room === channelsActiveRoom ? _channelsReply : null;
+    preview.hidden = !reply;
+    preview.innerHTML = reply && RS.composer && typeof RS.composer.preview === 'function'
+        ? RS.composer.preview({ title: 'Replying to ' + reply.author, text: reply.text, closeLabel: 'Cancel reply' })
+        : '';
+    if (RS.composer && typeof RS.composer.syncExtras === 'function') RS.composer.syncExtras('channel-composer');
+}
+
+// What a send carries: the reply's quoted line, a blank line, then the draft. Commands go as typed.
+function _channelsComposedText(draft) {
+    var reply = _channelsReply && _channelsReply.room === channelsActiveRoom ? _channelsReply : null;
+    if (!reply || String(draft).charAt(0) === '/') return draft;
+    return reply.quote + '\n\n' + draft;
 }
 
 function _channelsInsertMemberMention(member) {
@@ -522,9 +388,9 @@ function _channelsDisplayDate(timestampMs) {
     return Number.isNaN(date.getTime()) ? new Date() : date;
 }
 
-function _channelsFormatTime(timestampMs) {
-    var date = _channelsDisplayDate(timestampMs);
-    return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+// A peer's timestamp, clamped to a real date for display.
+function _channelsDisplayTime(timestampMs) {
+    return _channelsDisplayDate(timestampMs).getTime();
 }
 
 function _channelsDefaultNickname() {
@@ -536,7 +402,7 @@ function _channelsDefaultNickname() {
         if (active) name = active.display_name || active.nickname || '';
     }
     if (!name) {
-        try { name = localStorage.getItem('ratspeak_identity_name') || ''; } catch (_) {}
+        try { name = RS.privateStorage.getItem('ratspeak_identity_name') || ''; } catch (_) {}
     }
     name = String(name || 'rat').trim();
     return name.slice(0, 32) || 'rat';
@@ -600,10 +466,25 @@ function _channelsOwnedHubReady() {
         !!channelHubOwnDestinationHash();
 }
 
+// This device's own hub needs no network; every other hub does.
+function _channelsHubNeedsNetwork(destinationHash) {
+    if (_channelsNetworkOnline() !== false) return false;
+    var own = typeof channelHubOwnDestinationHash === 'function'
+        ? channelHubOwnDestinationHash()
+        : '';
+    return !own || String(destinationHash || '').trim().toLowerCase() !== own;
+}
+
+function _channelsShowNetworkFirst() {
+    if (typeof showToast === 'function') {
+        showToast('Connect to a network first.', 'toast-warning', 3200);
+    }
+}
+
 function channelsConnectToHub(hub, options) {
     hub = hub || {};
     options = options || {};
-    if (!options.public_consent_checked && !_channelsHasPublicConsent()) {
+    if (!options.public_consent_checked) {
         return _channelsEnsurePublicConsent().then(function(accepted) {
             if (!accepted) return null;
             return channelsConnectToHub(hub, Object.assign({}, options, {
@@ -625,6 +506,50 @@ function channelsConnectToHub(hub, options) {
         channelsActiveRoom = null;
         channelsHistorySelection = null;
         channelsApplySnapshot(snapshot);
+        return snapshot;
+    });
+}
+
+// The hub and nickname of the session that ended, while the snapshot names them.
+function _channelsEndedSessionTarget() {
+    var destination = String(
+        (channelsSnapshot.hub && channelsSnapshot.hub.destination_hash) ||
+        channelsSnapshot.selected_hub_destination ||
+        ''
+    ).trim().toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(destination)) return null;
+    var hubs = Array.isArray(channelsSnapshot.hubs) ? channelsSnapshot.hubs : [];
+    var state = hubs.find(function(hub) {
+        return String(hub.destination_hash || '').toLowerCase() === destination;
+    });
+    var saved = _channelsSavedHub(destination) || {};
+    var known = _channelsHubByDestination(destination);
+    return {
+        destination_hash: destination,
+        announced_name: saved.label || known.announced_name || known.name || '',
+        nickname: (state && state.desired && state.desired.nickname) ||
+            saved.nickname || _channelsDefaultNickname()
+    };
+}
+
+function channelsReconnect(control) {
+    var target = _channelsEndedSessionTarget();
+    if (!target) {
+        channelsOpenAddressSheet();
+        return Promise.resolve(null);
+    }
+    if (_channelsHubNeedsNetwork(target.destination_hash)) {
+        _channelsShowNetworkFirst();
+        return Promise.resolve(null);
+    }
+    if (control) control.disabled = true;
+    return channelsConnectToHub(target).catch(function(error) {
+        if (typeof showToast === 'function') {
+            showToast((error && error.message) || 'Could not reconnect to this hub.', 'toast-error', 3500);
+        }
+        return null;
+    }).then(function(snapshot) {
+        if (control) control.disabled = false;
         return snapshot;
     });
 }
@@ -1426,6 +1351,50 @@ function channelsLoadSavedRooms(destinationHash) {
     });
 }
 
+function _channelsReloadSavedState() {
+    var epoch = _channelsHistoryEpoch;
+    return RS.invoke('api_saved_channel_hubs').then(function(hubs) {
+        if (epoch === _channelsHistoryEpoch) {
+            channelsSavedHubs = Array.isArray(hubs) ? hubs : [];
+        }
+    }, function() {}).then(function() {
+        return channelsRefreshRoomIndex();
+    }).then(function() {
+        var active = channelsSnapshot.hub && channelsSnapshot.hub.destination_hash;
+        _channelsSavedRoomsHub = null;
+        return active ? channelsLoadSavedRooms(active) : null;
+    }).then(function() {
+        renderChannels();
+    });
+}
+
+// Forgetting removes the bookmark with its saved channels and access keys;
+// local history stays. Dropping the auto-save keys lets a later visit save again.
+function channelsForgetHub(destinationHash) {
+    var destination = String(destinationHash || '').trim().toLowerCase();
+    return RS.invoke('remove_saved_channel_hub', {
+        args: { destination_hash: destination }
+    }).then(function(result) {
+        var prefix = destination + '\n';
+        if (String(_channelsSaveHubKey || '').indexOf(prefix) === 0) _channelsSaveHubKey = null;
+        Object.keys(_channelsSavedRoomKeys).forEach(function(key) {
+            if (key.indexOf(prefix) === 0) delete _channelsSavedRoomKeys[key];
+        });
+        return _channelsReloadSavedState().then(function() { return result; });
+    });
+}
+
+function channelsForgetRoom(hubDestinationHash, roomName) {
+    var destination = String(hubDestinationHash || '').trim().toLowerCase();
+    var room = String(roomName || '').trim().toLowerCase();
+    return RS.invoke('remove_saved_channel_room', {
+        args: { hub_destination_hash: destination, room: room }
+    }).then(function(result) {
+        delete _channelsSavedRoomKeys[destination + '\n' + room];
+        return _channelsReloadSavedState().then(function() { return result; });
+    });
+}
+
 function _channelsHistoryEntry(context) {
     if (!context || !context.key) return null;
     if (!_channelsHistoryCache[context.key]) {
@@ -1790,15 +1759,6 @@ function _channelsEnsureHistory(context) {
     return entry;
 }
 
-// Re-read the saved hubs after the backend retires a superseded identity name
-// from them, so an already-loaded sheet stops offering the old nickname.
-function channelsRefreshSavedHubs() {
-    return RS.invoke('api_saved_channel_hubs').then(function(hubs) {
-        channelsSavedHubs = Array.isArray(hubs) ? hubs : [];
-        return channelsSavedHubs;
-    }).catch(function() { return channelsSavedHubs; });
-}
-
 function _channelsPersistConveniences() {
     if (channelsSnapshot.phase !== 'active' || !channelsSnapshot.hub) return;
     var hub = channelsSnapshot.hub;
@@ -1853,287 +1813,106 @@ function _channelsPersistConveniences() {
     });
 }
 
+// null until the first stats arrive; false only when no interface is online.
+function _channelsNetworkOnline() {
+    return typeof _anyInterfaceOnline === 'undefined' ? null : _anyInterfaceOnline;
+}
+
+function _channelsNetworkConfigured() {
+    return typeof _firstRunHasConfiguredInterface !== 'undefined' &&
+        _firstRunHasConfiguredInterface === true;
+}
+
+// What the view offers while no hub is live: 'offline', 'listening', 'heard', or 'saved'.
+function _channelsFirstViewState() {
+    if (_channelsNetworkOnline() === false) return 'offline';
+    var hubs = _channelsMergedHubs();
+    if (hubs.some(function(hub) { return hub.nearby; })) return 'heard';
+    return hubs.length ? 'saved' : 'listening';
+}
+
+function _channelsListenWindowElapsed() {
+    return _channelsOnlineSince > 0 &&
+        Date.now() - _channelsOnlineSince >= CHANNEL_HUB_LISTEN_WINDOW_MS;
+}
+
+// Both open the network status: it switches connections and hands off to Ratspeak Core.
+function _channelsNetworkAction() {
+    return { action: 'open-network', text: _channelsNetworkConfigured() ? 'Network status' : 'Connect to a network' };
+}
+
+// Stats and interface updates call this on every tick; only a change renders.
+function channelsNetworkChanged() {
+    var online = _channelsNetworkOnline();
+    var seen = String(online) + '|' + _channelsNetworkConfigured();
+    if (seen === _channelsSeenNetwork) return;
+    var cameOnline = online === true && _channelsOnlineSince === 0;
+    _channelsSeenNetwork = seen;
+    if (online !== true) _channelsOnlineSince = 0;
+    else if (cameOnline) _channelsOnlineSince = Date.now();
+    renderChannels();
+    _channelsRefreshHubMenu();
+    if (cameOnline && !_channelsIsConnected() && _channelsViewVisible()) {
+        channelsRefreshAvailableHubs();
+    }
+}
+
+// One timer moves the listening copy on when the window closes.
+function _channelsSyncListenTimer() {
+    var waiting = _channelsOnlineSince > 0 && !_channelsListenWindowElapsed() &&
+        !_channelsIsConnected() && !_channelsIsConnecting() &&
+        _channelsFirstViewState() === 'listening';
+    if (!waiting) {
+        if (_channelsListenTimer) clearTimeout(_channelsListenTimer);
+        _channelsListenTimer = null;
+        return;
+    }
+    if (_channelsListenTimer) return;
+    _channelsListenTimer = setTimeout(function() {
+        _channelsListenTimer = null;
+        renderChannels();
+    }, _channelsOnlineSince + CHANNEL_HUB_LISTEN_WINDOW_MS - Date.now());
+}
+
 function renderChannels() {
     if (!_channelsEl('channels-layout')) return;
+    _channelsSyncListenTimer();
     _channelsRenderHubStrip();
     _channelsRenderList();
     _channelsRenderRoom();
 }
 
-function _channelsHubPulseEnabled() {
-    return !(typeof window !== 'undefined' && window.matchMedia &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+// Kit tile tones for hub monograms, indexed by _channelsIdentityTone.
+var CHANNEL_HUB_TONES = ['', 'info', 'purple', 'online', 'warning', 'info'];
+
+// Appends one RS.kit glyph as a node, so the kit's direct-child icon rules apply.
+function _channelsAppendIcon(parent, name, className) {
+    var holder = document.createElement('span');
+    holder.innerHTML = RS.kit.icon(name, className);
+    var glyph = holder.firstChild;
+    if (glyph) parent.appendChild(glyph);
+    return glyph;
 }
 
-function _channelsPlayHubSignal(strip) {
-    if (!strip || !_channelsHubPulseEnabled()) return;
-    strip.classList.remove('link-arrived');
-    requestAnimationFrame(function() {
-        if (strip.dataset.phase === 'active') strip.classList.add('link-arrived');
-    });
-}
-
-function _channelsStopHubPulse(strip) {
-    if (_channelsHubPulseTimer != null) {
-        clearInterval(_channelsHubPulseTimer);
-        _channelsHubPulseTimer = null;
-    }
-    if (strip) strip.classList.remove('link-arrived');
-}
-
-function _channelsSyncHubPulse(strip, phase) {
-    if (phase !== 'active' || !_channelsHubPulseEnabled()) {
-        _channelsStopHubPulse(strip);
-        return;
-    }
-    if (_channelsHubPulseTimer != null) return;
-    _channelsHubPulseTimer = setInterval(function() {
-        if (channelsSnapshot.phase === 'active' && _channelsViewVisible()) {
-            _channelsPlayHubSignal(strip);
-        }
-    }, CHANNEL_HUB_PULSE_INTERVAL_MS);
-}
-
-function _channelsRenderHubStrip() {
-    var strip = _channelsEl('channel-hub-strip');
-    var summary = _channelsEl('channel-hub-summary');
-    var menu = _channelsEl('channel-hub-menu-btn');
-    if (!strip) return;
-
-    var previousPhase = strip.dataset.phase || '';
-    var nextPhase = channelsSnapshot.phase || 'unavailable';
-    strip.dataset.phase = nextPhase;
-    if (nextPhase === 'active' && previousPhase !== 'active') {
-        _channelsPlayHubSignal(strip);
-    }
-    _channelsSyncHubPulse(strip, nextPhase);
-    if (menu) menu.hidden = false;
-
-    var hub = channelsSnapshot.hub;
-    var title = _channelsPhaseLabel(channelsSnapshot.phase);
-    var meta = channelsSnapshot.last_error || 'Choose a hub to begin';
-    if (hub) {
-        title = _channelsHubName(hub);
-        if (channelsSnapshot.phase === 'active') {
-            meta = 'Connected as ' + (channelsSnapshot.nickname || 'guest');
-        } else if (channelsSnapshot.phase === 'stale') {
-            meta = 'Link is recovering';
-        } else if (_channelsIsConnecting()) {
-            meta = _channelsPhaseLabel(channelsSnapshot.phase) + '\u2026';
-        } else if (channelsSnapshot.last_error) {
-            meta = channelsSnapshot.last_error;
-        } else {
-            meta = _channelsShortHash(hub.destination_hash);
-        }
-    }
-    _channelsSetText('channel-hub-strip-title', title);
-    _channelsSetText('channel-hub-strip-meta', meta);
-    if (summary) {
-        var summaryAction = hub ? 'Hub options' : 'Manage Hub';
-        summary.title = summaryAction;
-        summary.setAttribute('aria-haspopup', hub ? 'menu' : 'dialog');
-        summary.setAttribute('aria-label', summaryAction + '. ' + title + '. ' + meta);
-    }
-}
-
-function _channelsRenderList() {
-    var list = _channelsEl('channels-list');
-    var label = _channelsEl('channels-list-label');
-    var join = _channelsEl('channels-join-btn');
-    if (!list) return;
-    list.textContent = '';
-
-    if (_channelsIsConnected()) {
-        if (label) label.textContent = 'Active';
-        if (join) {
-            join.hidden = false;
-            join.textContent = 'Join';
-            join.setAttribute('aria-label', 'Join a channel on this hub');
-        }
-        var liveNames = {};
-        channelsSnapshot.rooms.forEach(function(room) {
-            liveNames[room.name] = true;
-        });
-        var savedOnlyRooms = channelsSavedRooms.filter(function(saved) {
-            return !liveNames[saved.room_name];
-        });
-        channelsSnapshot.rooms.forEach(function(room) {
-            list.appendChild(_channelsBuildRoomRow(room, false));
-        });
-        if (!channelsSnapshot.rooms.length) {
-            list.appendChild(_channelsActiveEmpty('No currently active channels'));
-        }
-        if (savedOnlyRooms.length) {
-            list.appendChild(_channelsListSection('History', {
-                className: 'channel-history-section'
-            }));
-        }
-        savedOnlyRooms.forEach(function(saved) {
-            var indexed = channelsRoomIndex.find(function(entry) {
-                return entry.hub_destination_hash === saved.hub_destination_hash &&
-                    entry.room_name === saved.room_name;
-            });
-            list.appendChild(_channelsBuildRoomRow({ name: saved.room_name }, true, {
-                hub_destination_hash: saved.hub_destination_hash,
-                has_history: !!(indexed && indexed.has_history),
-                topic: indexed && indexed.topic
-            }));
-        });
-
-        var directory = channelsSnapshot.directory || {};
-        var directoryRooms = Array.isArray(directory.rooms) ? directory.rooms : [];
-        var knownNames = Object.assign({}, liveNames);
-        savedOnlyRooms.forEach(function(saved) { knownNames[saved.room_name] = true; });
-        var availableRooms = directoryRooms.filter(function(room) {
-            return room && room.name && !knownNames[room.name];
-        });
-        list.appendChild(_channelsListSection('Discover', {
-            className: 'channel-directory-section',
-            actionText: directory.phase === 'loading' ? 'Checking\u2026' : 'Refresh',
-            actionDisabled: directory.phase === 'loading',
-            action: function() { channelsRefreshDirectory(true); }
-        }));
-        availableRooms.forEach(function(room) {
-            list.appendChild(_channelsBuildDirectoryRoomRow(room));
-        });
-        if (directory.phase === 'loading') {
-            list.appendChild(_channelsDirectoryStatus(
-                availableRooms.length ? 'Refreshing public channels\u2026' : 'Checking this hub\u2026'
-            ));
-        } else if (directory.phase === 'error') {
-            list.appendChild(_channelsDirectoryStatus(
-                'Could not refresh public channels',
-                directory.last_error || 'Try again when the Link is available',
-                'error'
-            ));
-        } else if (directory.phase === 'idle') {
-            list.appendChild(_channelsDirectoryStatus(
-                'Public channels have not been requested yet',
-                'Refresh to ask this hub'
-            ));
-        } else if (!availableRooms.length) {
-            list.appendChild(_channelsDirectoryStatus('No discoverable channels found.'));
-        }
-        if (directory.complete === false && Number(directory.omitted_count) > 0) {
-            var omitted = Number(directory.omitted_count);
-            list.appendChild(_channelsDirectoryStatus(
-                omitted + (omitted === 1
-                    ? ' more channel was not included'
-                    : ' more channels were not included'),
-                'The hub kept its response within one constrained packet',
-                'warning'
-            ));
-        }
-        return;
-    }
-
-    var recentRooms = channelsRoomIndex.slice().sort(function(a, b) {
-        var bRecent = Number(b.latest_recorded_at_ms) || (Number(b.last_joined) || 0) * 1000;
-        var aRecent = Number(a.latest_recorded_at_ms) || (Number(a.last_joined) || 0) * 1000;
-        return bRecent - aRecent;
-    });
-    if (label) label.textContent = recentRooms.length ? 'Browse' : 'Available hubs';
-    if (join) join.hidden = true;
-    var hubs = _channelsMergedHubs();
-    if (hubs.length && recentRooms.length) {
-        list.appendChild(_channelsListSection('Available hubs'));
-    }
-    hubs.forEach(function(hub) { list.appendChild(_channelsBuildHubRow(hub)); });
-    if (!hubs.length && !recentRooms.length) {
-        var ownHubReady = _channelsOwnedHubReady();
-        var emptyText = _channelsIsConnecting()
-            ? 'Connecting to hub\u2026'
-            : (ownHubReady ? 'No other hubs available' : 'No channel hubs yet');
-        list.appendChild(_channelsEmptyList(
-            emptyText,
-            ownHubReady ? null : 'Connect to a hub',
-            ownHubReady ? null : 'connect'
-        ));
-    }
-    if (recentRooms.length) {
-        list.appendChild(_channelsListSection('On this device'));
-        recentRooms.forEach(function(saved) {
-            list.appendChild(_channelsBuildRoomRow({ name: saved.room_name }, true, {
-                hub_destination_hash: saved.hub_destination_hash,
-                has_history: !!saved.has_history,
-                topic: saved.topic,
-                hub_label: _channelsTimelineHubName(_channelsHubByDestination(
-                    saved.hub_destination_hash
-                ))
-            }));
-        });
-    }
-}
-
-function _channelsListSection(text, options) {
+function _channelsTile(options) {
     options = options || {};
-    var section = document.createElement('div');
-    section.className = 'channels-list-section' +
-        (options.className ? ' ' + options.className : '');
-    var label = document.createElement('span');
-    label.textContent = text;
-    section.appendChild(label);
-    if (options.actionText) {
-        var action = document.createElement('button');
-        action.type = 'button';
-        action.className = 'channels-list-section-action';
-        action.textContent = options.actionText;
-        action.disabled = !!options.actionDisabled;
-        action.addEventListener('click', function(event) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (typeof options.action === 'function') options.action();
-        });
-        section.appendChild(action);
+    var tile = document.createElement('span');
+    tile.className = 'ui-tile' + (options.tone ? ' ui-tile--' + options.tone : '') +
+        (options.size === 'lg' ? ' ui-tile--lg' : '');
+    tile.setAttribute('aria-hidden', 'true');
+    if (options.text) {
+        var mono = document.createElement('b');
+        mono.className = 'ch-mono';
+        mono.textContent = options.text;
+        tile.appendChild(mono);
+    } else if (options.spinner) {
+        var spin = document.createElement('span');
+        spin.className = 'ui-spin ui-spin--ring';
+        tile.appendChild(spin);
+    } else if (options.icon) {
+        _channelsAppendIcon(tile, options.icon);
     }
-    return section;
-}
-
-function _channelsActiveEmpty(text) {
-    var empty = document.createElement('div');
-    empty.className = 'channel-active-empty';
-    empty.textContent = text;
-    return empty;
-}
-
-function _channelsDirectoryStatus(text, detail, tone) {
-    var status = document.createElement('div');
-    status.className = 'channel-directory-status';
-    if (tone) status.dataset.tone = tone;
-    var label = document.createElement('span');
-    label.textContent = text;
-    status.appendChild(label);
-    if (detail) {
-        var copy = document.createElement('small');
-        copy.textContent = detail;
-        status.appendChild(copy);
-    }
-    return status;
-}
-
-function _channelsEmptyList(text, actionText, action) {
-    var empty = document.createElement('div');
-    empty.className = 'channels-list-empty';
-    var label = document.createElement('span');
-    label.textContent = text;
-    empty.appendChild(label);
-    if (actionText) {
-        var button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'nr-btn nr-btn-sm';
-        button.dataset.channelAction = action;
-        button.textContent = actionText;
-        empty.appendChild(button);
-    }
-    return empty;
-}
-
-function _channelsRadioIcon() {
-    return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8.5 16.5a6 6 0 0 1 0-9"/><path d="M15.5 7.5a6 6 0 0 1 0 9"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>';
-}
-
-function _channelsRoomIcon() {
-    return '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="9" y1="3" x2="7" y2="21"/><line x1="17" y1="3" x2="15" y2="21"/><line x1="4" y1="9" x2="20" y2="9"/><line x1="3" y1="15" x2="19" y2="15"/></svg>';
+    return tile;
 }
 
 function _channelsHubMonogram(hub) {
@@ -2142,103 +1921,526 @@ function _channelsHubMonogram(hub) {
     return (characters[0] || 'H').toLocaleUpperCase();
 }
 
+function _channelsBuildHubMark(hub) {
+    return _channelsTile({
+        text: _channelsHubMonogram(hub),
+        tone: CHANNEL_HUB_TONES[Number(_channelsIdentityTone(hub && hub.destination_hash))] || ''
+    });
+}
+
 function _channelsHubDistance(hub) {
     if (!hub || !hub.nearby || typeof hub.hops !== 'number') return '';
     if (hub.hops === 0) return 'Direct';
     return hub.hops + (hub.hops === 1 ? ' hop' : ' hops');
 }
 
-function _channelsHubMeta(hub) {
-    var hash = _channelsShortHash(hub && hub.destination_hash);
-    return hub && hub.saved ? 'Saved \u00b7 ' + hash : hash;
+function _channelsTimeLabel(element, timestampMs) {
+    element.textContent = RS.kit.time.row(timestampMs);
+    element.title = RS.kit.time.full(timestampMs);
+    return element;
 }
 
-function _channelsBuildHubMark(hub) {
-    var mark = document.createElement('span');
-    mark.className = 'channel-hub-row-mark';
-    mark.dataset.tone = _channelsIdentityTone(hub && hub.destination_hash);
-    mark.textContent = _channelsHubMonogram(hub);
-    mark.setAttribute('aria-hidden', 'true');
-    return mark;
-}
-
-function _channelsBuildHubRow(hub, options) {
-    options = options || {};
-    var row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'channel-hub-row' + (options.current ? ' current' : '');
-    row.dataset.destinationHash = hub.destination_hash;
+// One kit list row: lead, title and time, a secondary line with an optional badge, and a trailing slot.
+function _channelsBuildRow(options) {
+    var row = document.createElement(options.tag || 'button');
+    if (row.tagName === 'BUTTON') row.type = 'button';
+    row.className = 'ui-row' + (options.one ? ' ui-row--one' : '') +
+        (options.unread ? ' is-unread' : '') +
+        (options.className ? ' ' + options.className : '');
     if (options.current) row.setAttribute('aria-current', 'true');
-    row.disabled = !!options.disabled;
-
-    row.appendChild(_channelsBuildHubMark(hub));
-
-    var copy = document.createElement('span');
-    copy.className = 'channel-hub-row-copy';
+    if (options.lead) row.appendChild(options.lead);
+    var main = document.createElement('span');
+    main.className = 'ui-row-main';
+    var top = document.createElement('span');
+    top.className = 'ui-row-top';
     var title = document.createElement('span');
-    title.className = 'channel-hub-row-title';
-    title.textContent = _channelsHubName(hub);
-    var meta = document.createElement('span');
-    meta.className = 'channel-hub-row-meta';
-    meta.textContent = _channelsHubMeta(hub);
-    copy.appendChild(title);
-    copy.appendChild(meta);
-    row.appendChild(copy);
-
-    var trailing = document.createElement('span');
-    trailing.className = 'channel-hub-row-trailing';
-    var distance = document.createElement('span');
-    distance.className = 'channel-hub-row-distance';
-    distance.textContent = _channelsHubDistance(hub);
-    if (distance.textContent) trailing.appendChild(distance);
-    if (options.status) {
-        var status = document.createElement('span');
-        status.className = 'channel-row-status' +
-            (options.statusTone ? ' ' + options.statusTone : '');
-        status.textContent = options.status;
-        trailing.appendChild(status);
+    title.className = 'ui-row-title';
+    title.textContent = options.title;
+    top.appendChild(title);
+    if (options.tag_text) {
+        var tag = document.createElement('span');
+        tag.className = 'ui-tag';
+        tag.textContent = options.tag_text;
+        top.appendChild(tag);
     }
-    if (trailing.childNodes.length) row.appendChild(trailing);
-    row.addEventListener('click', function() {
-        if (typeof options.onSelect === 'function') options.onSelect(hub);
-        else channelsOpenConnectSheet(hub);
-    });
+    if (options.time) {
+        var time = document.createElement('span');
+        time.className = 'ui-time';
+        top.appendChild(_channelsTimeLabel(time, options.time));
+    }
+    main.appendChild(top);
+    if (options.sub) {
+        var sub = document.createElement('span');
+        sub.className = 'ui-row-sub';
+        var text = document.createElement('span');
+        text.className = 't';
+        text.textContent = options.sub;
+        sub.appendChild(text);
+        if (options.badge) sub.appendChild(options.badge);
+        main.appendChild(sub);
+    }
+    row.appendChild(main);
+    if (options.trailing) row.appendChild(options.trailing);
+    else if (options.chevron) _channelsAppendIcon(row, 'chevron-right');
     return row;
 }
 
-function _channelsBuildDirectoryRoomRow(room) {
-    var row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'channel-room-row channel-directory-room';
-    row.dataset.room = room.name;
-    row.setAttribute('aria-label', 'Join ' + _channelsRoomDisplayName(room.name));
+function _channelsListGroup(parent, caption) {
+    var group = document.createElement('div');
+    group.className = 'ui-list';
+    if (caption) group.dataset.key = 'group-' + caption;
+    if (caption) {
+        var label = document.createElement('p');
+        label.className = 'ui-caption';
+        label.textContent = caption;
+        group.appendChild(label);
+    }
+    parent.appendChild(group);
+    return group;
+}
 
-    var icon = document.createElement('span');
-    icon.className = 'channel-room-row-icon';
-    icon.innerHTML = _channelsRoomIcon();
-    row.appendChild(icon);
+// A quiet line under a list group; an action follows as a link.
+function _channelsListNote(text, options) {
+    options = options || {};
+    var note = document.createElement('p');
+    note.className = 'ch-list-note';
+    if (options.tone) note.dataset.tone = options.tone;
+    if (text) {
+        var label = document.createElement('span');
+        label.textContent = text;
+        note.appendChild(label);
+    }
+    if (options.detail) {
+        var detail = document.createElement('small');
+        detail.textContent = options.detail;
+        note.appendChild(detail);
+    }
+    if (options.actionText) {
+        var action = document.createElement('button');
+        action.type = 'button';
+        action.className = 'ui-link';
+        action.textContent = options.actionText;
+        action.disabled = !!options.actionDisabled;
+        action.addEventListener('click', function(event) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (typeof options.action === 'function') options.action();
+        });
+        note.appendChild(action);
+    }
+    return note;
+}
 
-    var copy = document.createElement('span');
-    copy.className = 'channel-room-row-copy';
+// Desktop and phone differ only in where the first step is explained.
+function _channelsOnly(kind, child) {
+    var wrap = document.createElement('div');
+    wrap.className = kind === 'phone' ? 'ui-phone-only' : 'ui-desk-only';
+    wrap.appendChild(child);
+    return wrap;
+}
+
+// The kit empty state with channel actions; buttons route through data-channel-action.
+function _channelsEmptyState(view) {
+    var empty = document.createElement('div');
+    empty.className = 'ui-empty ui-empty--center ch-empty' + (view.quiet ? ' ui-empty--quiet' : '');
+    if (view.role) empty.setAttribute('role', view.role);
+    if (view.tile) {
+        empty.appendChild(_channelsTile(Object.assign({ size: 'lg' }, view.tile)));
+    }
+    var title = document.createElement('h3');
+    title.className = 'ui-empty-title';
+    title.textContent = view.title;
+    empty.appendChild(title);
+    if (view.body) {
+        var body = document.createElement('p');
+        body.className = 'ui-empty-body';
+        body.textContent = view.body;
+        empty.appendChild(body);
+    }
+    if (view.actions && view.actions.length) {
+        var actions = document.createElement('div');
+        actions.className = 'ui-empty-actions';
+        view.actions.forEach(function(entry) {
+            var button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'ui-btn' + (entry.kind ? ' ui-btn--' + entry.kind : '');
+            button.dataset.channelAction = entry.action;
+            if (entry.room) button.dataset.room = entry.room;
+            button.textContent = entry.text;
+            actions.appendChild(button);
+        });
+        empty.appendChild(actions);
+    }
+    return empty;
+}
+
+// The selected hub with the best name this device knows for it.
+function _channelsCurrentHub() {
+    var current = _channelsHubSwitcherModel().current;
+    if (!current) return channelsSnapshot.hub;
+    if (!current.name && !current.announced_name && !current.label && channelsPendingHubLabel) {
+        current.label = channelsPendingHubLabel;
+    }
+    return current;
+}
+
+// The first screen follows the network: no network, listening, hubs heard, connecting, ended.
+function _channelsFirstView() {
+    var hub = _channelsCurrentHub();
+    if (_channelsIsConnecting()) {
+        return {
+            tile: { spinner: true },
+            title: 'Connecting to ' + _channelsHubName(hub),
+            body: 'Securing the link. Your channels rejoin on their own once the hub answers.',
+            actions: [{ text: 'Cancel', action: 'disconnect', kind: 'quiet' }],
+            role: 'status'
+        };
+    }
+    if (channelsSnapshot.phase === 'error' && hub) {
+        return {
+            tile: { icon: 'alert', tone: 'warning' },
+            title: 'The channel session ended',
+            body: channelsSnapshot.last_error || 'The channel Link closed. Reconnect when you are ready.',
+            actions: [{ text: 'Reconnect', action: 'reconnect', kind: 'primary' }]
+        };
+    }
+    var state = _channelsFirstViewState();
+    if (state === 'offline') {
+        var network = _channelsNetworkAction();
+        if (_channelsOwnedHubReady()) {
+            return {
+                tile: { icon: 'server', tone: 'online' },
+                title: 'Your hub is running',
+                body: 'Other hubs need a network connection.',
+                actions: [
+                    { text: 'Open hub', action: 'open-owned-hub', kind: 'primary' },
+                    { text: network.text, action: network.action }
+                ]
+            };
+        }
+        return {
+            tile: { icon: 'channels' },
+            title: 'Channels need a network',
+            body: 'Channels are group chats hosted on hubs. Connect to a network to find hubs nearby and on the internet.',
+            actions: [{ text: network.text, action: network.action, kind: 'primary' }]
+        };
+    }
+    if (_channelsOwnedHubReady()) {
+        return {
+            tile: { icon: 'server', tone: 'online' },
+            title: 'Open your hub',
+            body: 'Enter as the owner, then create or join a channel.',
+            actions: [{ text: 'Open hub', action: 'open-owned-hub', kind: 'primary' }]
+        };
+    }
+    if (state === 'listening') {
+        return {
+            tile: { icon: 'radio', tone: 'online' },
+            title: 'Listening for hubs',
+            body: _channelsListenWindowElapsed()
+                ? 'No hubs heard yet.'
+                : 'Hubs show up as they announce. Most announce every 15 minutes, so this can take a little while.',
+            actions: [{ text: 'Add a hub by address', action: 'add-address' }]
+        };
+    }
+    return {
+        quiet: true,
+        title: 'Choose a hub',
+        body: 'A hub hosts channels. Pick one from the list, or add one by its address.'
+    };
+}
+
+// What the hub strip says: the hub in use and how its link is, or why there is none.
+function _channelsHubStripModel() {
+    var phase = channelsSnapshot.phase || 'unavailable';
+    var hub = _channelsCurrentHub();
+    if (hub && phase !== 'offline' && phase !== 'unavailable') {
+        var model = { hub: hub, title: _channelsHubName(hub), menu: true, dot: '', pulse: false, sub: '' };
+        if (phase === 'active') {
+            model.dot = 'online';
+            model.sub = 'Connected as ' + (channelsSnapshot.nickname || _channelsDefaultNickname());
+        } else if (phase === 'stale' || phase === 'reconnecting') {
+            model.dot = 'warning';
+            model.pulse = true;
+            model.sub = 'Reconnecting\u2026';
+        } else if (_channelsIsConnecting()) {
+            model.dot = 'warning';
+            model.pulse = true;
+            model.sub = 'Connecting\u2026';
+        } else {
+            model.dot = 'error';
+            model.sub = 'Session ended';
+        }
+        return model;
+    }
+    if (_channelsFirstViewState() === 'offline') {
+        return _channelsOwnedHubReady()
+            ? { title: 'No hub yet', dot: 'online', sub: 'Your hub is running', menu: false }
+            : { title: 'Not connected', dot: 'error', sub: 'No network', menu: false };
+    }
+    if (_channelsNetworkOnline() === true) {
+        return { title: 'No hub yet', dot: 'online', sub: 'Network connected', menu: false };
+    }
+    return { title: 'No hub yet', dot: '', sub: '', menu: false };
+}
+
+function _channelsRenderHubStrip() {
+    var strip = _channelsEl('channel-hub-strip');
+    if (!strip) return;
+    var model = _channelsHubStripModel();
+    strip.dataset.phase = channelsSnapshot.phase || 'unavailable';
+    var tag = model.menu ? 'BUTTON' : 'DIV';
+    var row = _channelsEl('channel-hub-summary');
+    if (!row || row.tagName !== tag) {
+        if (_channelsHubMenu) RS.kit.closeMenu();
+        strip.textContent = '';
+        row = document.createElement(tag.toLowerCase());
+        row.id = 'channel-hub-summary';
+        row.className = 'ui-row';
+        if (model.menu) {
+            row.type = 'button';
+            row.setAttribute('aria-haspopup', 'menu');
+            row.setAttribute('aria-expanded', 'false');
+            row.addEventListener('click', function() { channelsOpenHubMenu(row); });
+        } else {
+            row.setAttribute('role', 'status');
+        }
+        strip.appendChild(row);
+    }
+    row.textContent = '';
+    row.appendChild(model.hub
+        ? _channelsBuildHubMark(model.hub)
+        : _channelsTile({ icon: 'channels', tone: 'neutral' }));
+    var main = document.createElement('span');
+    main.className = 'ui-row-main';
     var title = document.createElement('span');
-    title.className = 'channel-room-row-title';
-    title.textContent = _channelsRoomDisplayName(room.name);
-    var meta = document.createElement('span');
-    meta.className = 'channel-room-row-meta';
-    meta.textContent = room.topic || 'Public channel on this hub';
-    copy.appendChild(title);
-    copy.appendChild(meta);
-    row.appendChild(copy);
+    title.className = 'ui-row-title';
+    title.id = 'channel-hub-strip-title';
+    title.textContent = model.title;
+    main.appendChild(title);
+    if (model.sub) {
+        var sub = document.createElement('span');
+        sub.className = 'ui-row-sub';
+        var status = document.createElement('span');
+        status.className = 't ch-hub-status';
+        if (model.dot) {
+            var dot = document.createElement('span');
+            dot.className = 'ui-dot ui-dot--' + model.dot + (model.pulse ? ' ui-dot--pulse' : '');
+            dot.setAttribute('aria-hidden', 'true');
+            status.appendChild(dot);
+        }
+        var meta = document.createElement('span');
+        meta.id = 'channel-hub-strip-meta';
+        meta.textContent = model.sub;
+        status.appendChild(meta);
+        sub.appendChild(status);
+        main.appendChild(sub);
+    }
+    row.appendChild(main);
+    var label = [model.title, model.sub].filter(Boolean).join(', ');
+    if (model.menu) {
+        _channelsAppendIcon(row, 'updown');
+        row.setAttribute('aria-label', label + '. Switch hub or see hub options');
+    } else {
+        row.setAttribute('aria-label', label);
+    }
+}
 
-    var action = document.createElement('span');
-    action.className = 'channel-row-add';
-    action.textContent = '+';
-    action.setAttribute('aria-hidden', 'true');
-    row.appendChild(action);
-    row.addEventListener('click', function() {
-        channelsOpenJoinSheet(room.name);
+// ---------------------------------------------------------------- hub menu
+
+var _channelsHubMenu = null;
+
+function _channelsHubMenuCurrentMeta(current) {
+    var phase = channelsSnapshot.phase;
+    if (phase === 'active') {
+        // The live link knows its own hop count even when no announce was cached.
+        var distance = _channelsHubDistance(Object.assign({}, current, {
+            nearby: current.nearby || typeof current.hops === 'number'
+        }));
+        return 'Connected' + (distance ? ' \u00b7 ' + distance : '');
+    }
+    if (phase === 'stale' || phase === 'reconnecting') return 'Reconnecting\u2026';
+    if (_channelsIsConnecting()) return 'Connecting\u2026';
+    return 'Session ended';
+}
+
+// The hub menu's items: the hubs (current checked), then add, share, details, and leaving.
+function _channelsHubMenuItems(choose) {
+    var model = _channelsHubSwitcherModel();
+    var offline = _channelsNetworkOnline() === false;
+    var blocked = _channelsConnectCommandBlocked();
+    var items = [];
+    function hub(entry, hint, current) {
+        items.push({
+            label: _channelsHubName(entry),
+            hint: hint,
+            icon: 'channels',
+            checked: current,
+            disabled: !current && (offline || blocked),
+            destination: entry.destination_hash,
+            onSelect: function() { choose(current ? 'current' : 'switch', entry); }
+        });
+    }
+    if (model.current) hub(model.current, _channelsHubMenuCurrentMeta(model.current), true);
+    model.nearby.forEach(function(entry) { hub(entry, _channelsHubDistance(entry) || 'Nearby', false); });
+    model.saved.forEach(function(entry) { hub(entry, 'Saved', false); });
+    items.push({ separator: true });
+    items.push({ label: 'Add a hub by address\u2026', icon: 'plus', disabled: offline,
+        onSelect: function() { choose('add'); } });
+    if (channelsSnapshot.hub) {
+        items.push({ label: 'Share this hub', icon: 'qr', onSelect: function() { choose('share'); } });
+        items.push({ label: 'Hub details', icon: 'info', onSelect: function() { choose('details'); } });
+    }
+    items.push({ separator: true });
+    if (channelsSnapshot.phase === 'error') {
+        items.push({ label: 'Reconnect', icon: 'refresh', onSelect: function() { choose('reconnect'); } });
+    }
+    items.push({ label: _channelsIsConnecting() ? 'Cancel connection' : 'Disconnect', icon: 'x-circle',
+        danger: true, onSelect: function() { choose('disconnect'); } });
+    return items;
+}
+
+function _channelsHubMenuKey(items) {
+    return items.map(function(item) { return item.separator ? '-' : item.label; }).join('|');
+}
+
+function _channelsConfirmDisconnect() {
+    var hub = channelsSnapshot.hub || _channelsHubSwitcherModel().current || {};
+    var displayName = _channelsHubName(hub);
+    var canceling = _channelsIsConnecting();
+    var proceed = typeof rsConfirm === 'function'
+        ? rsConfirm({
+            title: canceling ? 'Stop connecting to ' + displayName + '?' : 'Disconnect from ' + displayName + '?',
+            message: canceling
+                ? 'Ratspeak stops trying to reach this hub. You can connect again from the list.'
+                : 'Live channel sessions end. Your history stays on this device.',
+            confirmText: canceling ? 'Cancel connection' : 'Disconnect',
+            cancelText: canceling ? 'Keep connecting' : 'Stay connected',
+            danger: true
+        })
+        : Promise.resolve(true);
+    return proceed.then(function(confirmed) {
+        if (confirmed) return _channelsDisconnectFromHub();
+        return null;
     });
-    return row;
+}
+
+// The hub strip's menu: the kit menu, anchored under the strip on desktop and a sheet on a phone.
+function channelsOpenHubMenu(trigger) {
+    var openedEpoch = _channelsHistoryEpoch;
+    var openedGeneration = Number(channelsSnapshot.generation) || 0;
+    function contextIsCurrent() {
+        return openedEpoch === _channelsHistoryEpoch &&
+            openedGeneration === (Number(channelsSnapshot.generation) || 0);
+    }
+    function choose(action, hub) {
+        if (action === 'switch') {
+            if (!contextIsCurrent()) {
+                if (typeof showToast === 'function') {
+                    showToast('Channels changed. Choose a hub again.', 'toast-warning', 2800);
+                }
+                return;
+            }
+            channelsOpenConnectSheet(hub);
+        } else if (action === 'add') {
+            channelsOpenAddressSheet();
+        } else if (action === 'share' && channelsSnapshot.hub) {
+            channelsOpenChannelShare(channelsSnapshot.hub.destination_hash, null);
+        } else if (action === 'details') {
+            channelsOpenHubDetails();
+        } else if (action === 'reconnect') {
+            channelsReconnect();
+        } else if (action === 'disconnect') {
+            _channelsConfirmDisconnect();
+        }
+    }
+    var items = _channelsHubMenuItems(choose);
+    var compact = RS.kit.compact();
+    var handle = RS.kit.menu(trigger, {
+        title: 'Hubs',
+        caption: compact ? '' : 'Hubs',
+        items: items,
+        align: 'start',
+        hints: true,
+        onClose: function() {
+            if (_channelsHubMenu && _channelsHubMenu.handle === handle) _channelsHubMenu = null;
+        }
+    });
+    if (!handle) return null;
+    var open = { handle: handle, items: items, trigger: trigger, choose: choose };
+    _channelsHubMenu = open;
+    // The menu lists the announce cache; read it now so it never stays stale.
+    channelsRefreshAvailableHubs().then(function() {
+        if (_channelsHubMenu === open) _channelsRefreshHubMenu();
+    });
+    return handle;
+}
+
+// An open hub menu follows the network: a new set of hubs reopens it; otherwise only what can be chosen changes.
+function _channelsRefreshHubMenu() {
+    var open = _channelsHubMenu;
+    if (!open) return;
+    var next = _channelsHubMenuItems(open.choose);
+    if (_channelsHubMenuKey(next) !== _channelsHubMenuKey(open.items)) {
+        RS.kit.closeMenu();
+        if (open.trigger && open.trigger.isConnected !== false) channelsOpenHubMenu(open.trigger);
+        return;
+    }
+    next.forEach(function(item, index) {
+        if (item.separator) return;
+        open.items[index].disabled = item.disabled;
+        open.items[index].hint = item.hint;
+        var button = open.handle.el && open.handle.el.querySelector &&
+            open.handle.el.querySelector('[data-ui-menu-index="' + index + '"]');
+        if (button) button.disabled = !!item.disabled;
+    });
+}
+
+// ---------------------------------------------------------------- the list
+
+function _channelsUnreadBadge(unread) {
+    var count = unread.unread_count;
+    var muted = unread.notification_level === 'mute';
+    var badge = document.createElement('span');
+    badge.className = 'ui-count' + (muted ? ' ui-count--neutral' : '');
+    badge.textContent = count > 99 ? '99+' : String(count);
+    badge.setAttribute('aria-label', count + ' unread' +
+        (unread.mention_count ? ', mentions you' : '') + (muted ? ', muted' : ''));
+    return badge;
+}
+
+function _channelsPreviewAuthor(item) {
+    return String(item.nickname || _channelsShortHash(item.source_hash) || 'Hub').trim();
+}
+
+// The latest line a room shows in the list; with unread mentions, the latest one that mentions you.
+function _channelsRoomPreview(hubDestinationHash, room, unread) {
+    var key = _channelsHistoryKey(hubDestinationHash, room && room.name);
+    var entry = key ? _channelsHistoryCache[key] : null;
+    var items = (entry && Array.isArray(entry.items) ? entry.items : [])
+        .concat(room && Array.isArray(room.transcript) ? room.transcript : []);
+    var latest = null;
+    var mention = null;
+    items.forEach(function(item) {
+        if (!item || ['message', 'action', 'notice'].indexOf(item.kind || 'message') === -1) return;
+        if (!String(item.text || '').trim() || _channelsIsBlockedItem(item)) return;
+        var at = _channelsActivityTime(item);
+        if (!latest || at >= latest.at) latest = { item: item, at: at };
+        if (item.mentioned && !item.ours && (!mention || at >= mention.at)) {
+            mention = { item: item, at: at, mention: true };
+        }
+    });
+    var pick = unread && unread.mention_count > 0 && mention ? mention : latest;
+    if (!pick) return null;
+    var item = pick.item;
+    var text = String(item.text).replace(/\s+/g, ' ').trim();
+    var author = _channelsPreviewAuthor(item);
+    var line;
+    if (pick.mention) line = author + ' mentioned you: ' + text;
+    else if (item.kind === 'action') line = (item.ours ? 'You' : author) + ' ' + text;
+    else if (item.ours) line = 'You: ' + text;
+    else line = author + ': ' + text;
+    return { text: line, at: pick.at };
 }
 
 function _channelsBuildRoomRow(room, savedOnly, options) {
@@ -2252,97 +2454,418 @@ function _channelsBuildRoomRow(room, savedOnly, options) {
             channelsHistorySelection.room_name
         )
         : '';
-    var row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'channel-room-row' + (savedOnly ? ' channel-room-row-history' : '') + (
-        (!savedOnly && room.name === channelsActiveRoom) ||
-        (savedOnly && historyKey && historyKey === selectedHistoryKey)
-            ? ' active' : ''
-    );
-    row.dataset.room = room.name;
-    if (!savedOnly) row.dataset.phase = room.phase || 'joining';
-
-    var icon = document.createElement('span');
-    icon.className = 'channel-room-row-icon';
-    icon.innerHTML = _channelsRoomIcon();
-    row.appendChild(icon);
-
-    var copy = document.createElement('span');
-    copy.className = 'channel-room-row-copy';
-    var title = document.createElement('span');
-    title.className = 'channel-room-row-title';
-    title.textContent = _channelsRoomDisplayName(room.name);
-    var meta = document.createElement('span');
-    meta.className = 'channel-room-row-meta';
-    if (savedOnly) {
-        meta.textContent = _channelsRememberedRoomTopic(
-            roomHub,
-            room.name,
-            options.topic || room.topic
-        ) || (options.hub_label || (options.has_history ? 'Disconnected' : 'Saved channel'));
-    } else if (room.last_error) {
-        meta.textContent = room.last_error;
-    } else if (room.phase === 'joined') {
-        var count = Array.isArray(room.members) ? room.members.length : 0;
-        meta.textContent = count ? count + (count === 1 ? ' person here' : ' people here') : 'Joined';
-    } else {
-        meta.textContent = _channelsRoomPhaseLabel(room.phase);
-    }
-    copy.appendChild(title);
-    copy.appendChild(meta);
-    row.appendChild(copy);
-
+    var selected = (!savedOnly && !options.rejoining && room.name === channelsActiveRoom) ||
+        (savedOnly && !!historyKey && historyKey === selectedHistoryKey);
     var unread = _channelsRoomUnreadState(roomHub, room.name);
-    if (unread.unread_count > 0) {
-        var unreadBadge = document.createElement('span');
-        unreadBadge.className = 'channel-unread-badge' +
-            (unread.mention_count > 0 ? ' mention' : '') +
-            (unread.notification_level === 'mute' ? ' muted' : '');
-        unreadBadge.textContent = unread.unread_count > 99 ? '99+' : String(unread.unread_count);
-        unreadBadge.setAttribute(
-            'aria-label',
-            unread.unread_count + ' unread' +
-                (unread.mention_count ? ', ' + unread.mention_count + ' mentions' : '')
-        );
-        row.classList.add('has-unread');
-        if (unread.mention_count > 0) row.classList.add('has-mention');
-        row.appendChild(unreadBadge);
+    var preview = options.rejoining ? null : _channelsRoomPreview(roomHub, room, unread);
+    var sub;
+    if (options.rejoining) {
+        sub = 'Rejoins when the hub answers';
+    } else if (!savedOnly && room.last_error) {
+        sub = room.last_error;
+    } else if (!savedOnly && room.phase !== 'joined') {
+        sub = _channelsRoomPhaseLabel(room.phase);
+    } else if (preview) {
+        sub = preview.text;
+    } else if (savedOnly) {
+        sub = _channelsRememberedRoomTopic(roomHub, room.name, options.topic || room.topic) ||
+            options.hub_label || (options.has_history ? 'Not joined' : 'Saved channel');
+    } else {
+        var count = Array.isArray(room.members) ? room.members.length : 0;
+        sub = count ? count + (count === 1 ? ' person here' : ' people here') : 'Joined';
     }
-
-    if ((!savedOnly && room.phase !== 'joined') || (savedOnly && !options.has_history)) {
-        var status = document.createElement('span');
-        status.className = 'channel-row-status' + (!savedOnly && room.phase === 'error' ? ' error' : '');
-        status.textContent = savedOnly ? 'Saved' : _channelsRoomPhaseLabel(room.phase);
-        row.appendChild(status);
-    }
-
+    var at = options.rejoining ? 0
+        : (preview ? preview.at : Number(options.latest_recorded_at_ms) || 0);
+    var hasUnread = !options.rejoining && unread.unread_count > 0;
+    var row = _channelsBuildRow({
+        tag: options.rejoining ? 'div' : 'button',
+        lead: _channelsTile({ icon: 'hash', tone: savedOnly || options.rejoining ? 'neutral' : '' }),
+        title: _channelsRoomDisplayName(room.name),
+        time: at,
+        sub: sub,
+        badge: hasUnread ? _channelsUnreadBadge(unread) : null,
+        unread: hasUnread && unread.notification_level !== 'mute',
+        current: selected,
+        className: 'ch-room-row'
+    });
+    row.dataset.room = room.name;
+    // The key names all the row's click acts on.
+    row.dataset.key = (savedOnly ? 'saved-' + historyKey : 'room-') + room.name;
+    if (!savedOnly) row.dataset.phase = options.rejoining ? 'rejoining' : (room.phase || 'joining');
+    if (options.rejoining) return row;
     row.addEventListener('click', function() {
-        if (savedOnly) {
-            channelsSelectHistoryRoom(options.hub_destination_hash, room.name);
-        }
+        if (savedOnly) channelsSelectHistoryRoom(roomHub, room.name);
         else channelsSelectRoom(room.name);
     });
     return row;
 }
 
+function _channelsBuildDirectoryRoomRow(room) {
+    var join = document.createElement('button');
+    join.type = 'button';
+    join.className = 'ui-btn ui-btn--sm';
+    join.textContent = 'Join';
+    join.setAttribute('aria-label', 'Join ' + _channelsRoomDisplayName(room.name));
+    join.addEventListener('click', function(event) {
+        event.stopPropagation();
+        channelsOpenJoinSheet(room.name);
+    });
+    var row = _channelsBuildRow({
+        tag: 'div',
+        lead: _channelsTile({ icon: 'hash', tone: 'neutral' }),
+        title: _channelsRoomDisplayName(room.name),
+        sub: room.topic || 'Public channel on this hub',
+        trailing: join,
+        className: 'ch-discover-row'
+    });
+    row.dataset.room = room.name;
+    row.dataset.key = 'directory-' + room.name;
+    row.addEventListener('click', function() { channelsOpenJoinSheet(room.name); });
+    return row;
+}
+
+function _channelsHubRowMeta(hub) {
+    if (hub && hub.nearby) {
+        if (hub.hops === 0) return 'Direct, nearby';
+        if (typeof hub.hops === 'number') return hub.hops + (hub.hops === 1 ? ' hop away' : ' hops away');
+        return 'Nearby';
+    }
+    return 'Saved hub';
+}
+
+function _channelsBuildHubRow(hub) {
+    var row = _channelsBuildRow({
+        lead: _channelsBuildHubMark(hub),
+        title: _channelsHubName(hub),
+        sub: _channelsHubRowMeta(hub),
+        chevron: true,
+        className: 'ch-hub-row'
+    });
+    row.dataset.destinationHash = hub.destination_hash;
+    row.dataset.key = 'hub-' + hub.destination_hash;
+    row.addEventListener('click', function() {
+        var now = _channelsMergedHubs().filter(function(h) { return h.destination_hash === hub.destination_hash; })[0];
+        channelsOpenConnectSheet(now || hub);
+    });
+    return row;
+}
+
+function _channelsBuildAddHubRow() {
+    var row = _channelsBuildRow({
+        lead: _channelsTile({ icon: 'plus', tone: 'neutral' }),
+        title: 'Add a hub by address',
+        sub: 'From its link, QR code, or address',
+        className: 'ch-hub-row ch-add-row'
+    });
+    row.dataset.channelAction = 'add-address';
+    return row;
+}
+
+// Rooms the selected hub rejoins on its own once it answers.
+function _channelsRejoiningRooms() {
+    if (channelsSnapshot.rooms.length) return channelsSnapshot.rooms.map(function(room) { return room.name; });
+    var destination = _channelsSelectedHubDestination();
+    var hubs = Array.isArray(channelsSnapshot.hubs) ? channelsSnapshot.hubs : [];
+    for (var i = 0; i < hubs.length; i++) {
+        if (String(hubs[i].destination_hash || '').toLowerCase() !== destination) continue;
+        var rooms = hubs[i].durable && Array.isArray(hubs[i].durable.rooms) ? hubs[i].durable.rooms : [];
+        return rooms.map(function(room) { return room.name; }).filter(Boolean);
+    }
+    return [];
+}
+
+function _channelsRenderDirectory(list) {
+    var directory = channelsSnapshot.directory || {};
+    var directoryRooms = Array.isArray(directory.rooms) ? directory.rooms : [];
+    var known = {};
+    channelsSnapshot.rooms.forEach(function(room) { known[room.name] = true; });
+    channelsSavedRooms.forEach(function(saved) { known[saved.room_name] = true; });
+    var available = directoryRooms.filter(function(room) {
+        return room && room.name && !known[room.name];
+    });
+    var group = _channelsListGroup(list, 'Discover on this hub');
+    group.setAttribute('data-needs-core', '');
+    available.forEach(function(room) { group.appendChild(_channelsBuildDirectoryRoomRow(room)); });
+    var refresh = function() { channelsRefreshDirectory(true); };
+    if (directory.phase === 'loading') {
+        group.appendChild(_channelsListNote(
+            available.length ? 'Refreshing public channels\u2026' : 'Checking this hub\u2026'
+        ));
+    } else if (directory.phase === 'error') {
+        group.appendChild(_channelsListNote('Could not refresh public channels.', {
+            tone: 'error',
+            detail: directory.last_error || '',
+            actionText: 'Try again',
+            action: refresh
+        }));
+    } else if (directory.phase === 'idle') {
+        group.appendChild(_channelsListNote('This hub has not been asked for its public channels yet.', {
+            actionText: 'Refresh',
+            action: refresh
+        }));
+    } else if (!available.length) {
+        group.appendChild(_channelsListNote('No other public channels on this hub.', {
+            actionText: 'Refresh',
+            action: refresh
+        }));
+    }
+    if (directory.complete === false && Number(directory.omitted_count) > 0) {
+        var omitted = Number(directory.omitted_count);
+        group.appendChild(_channelsListNote(
+            omitted + (omitted === 1
+                ? ' more channel was not included.'
+                : ' more channels were not included.'),
+            { tone: 'warning', detail: 'The hub kept its answer within one packet.' }
+        ));
+    }
+    // Private and unlisted channels are joined by name.
+    group.appendChild(_channelsListNote('', {
+        actionText: 'Join a channel by name',
+        action: function() { channelsOpenJoinSheet(); }
+    }));
+}
+
+// Built aside, then morphed in: rows still there stay the same nodes, so a tap under a refresh lands.
+function _channelsRenderList() {
+    var shown = _channelsEl('channels-list');
+    if (!shown) return;
+    var list = document.createElement(shown.tagName);
+    var alone = _channelsFillList(list);
+    RS.kit.morph(shown, list);
+    // A phone list that is only the first view drops the no-hub strip above it.
+    var strip = _channelsEl('channel-hub-strip');
+    if (strip) strip.classList.toggle('is-first-view', alone && !_channelsHubStripModel().menu);
+}
+
+function _channelsFillList(list) {
+    if (_channelsIsConnected()) {
+        var liveNames = {};
+        channelsSnapshot.rooms.forEach(function(room) { liveNames[room.name] = true; });
+        var savedOnlyRooms = channelsSavedRooms.filter(function(saved) {
+            return !liveNames[saved.room_name];
+        });
+        var joined = _channelsListGroup(list, 'Joined');
+        channelsSnapshot.rooms.forEach(function(room) {
+            joined.appendChild(_channelsBuildRoomRow(room, false));
+        });
+        if (!channelsSnapshot.rooms.length) {
+            joined.appendChild(_channelsListNote('No currently active channels'));
+        }
+        if (savedOnlyRooms.length) {
+            var history = _channelsListGroup(list, 'History');
+            savedOnlyRooms.forEach(function(saved) {
+                var indexed = channelsRoomIndex.find(function(entry) {
+                    return entry.hub_destination_hash === saved.hub_destination_hash &&
+                        entry.room_name === saved.room_name;
+                });
+                history.appendChild(_channelsBuildRoomRow({ name: saved.room_name }, true, {
+                    hub_destination_hash: saved.hub_destination_hash,
+                    has_history: !!(indexed && indexed.has_history),
+                    topic: indexed && indexed.topic,
+                    latest_recorded_at_ms: indexed && indexed.latest_recorded_at_ms
+                }));
+            });
+        }
+        _channelsRenderDirectory(list);
+        return false;
+    }
+
+    var hubs = _channelsMergedHubs();
+    var heard = hubs.filter(function(hub) { return hub.nearby; });
+    var saved = hubs.filter(function(hub) { return !hub.nearby; });
+    var connecting = _channelsIsConnecting();
+    var offline = _channelsNetworkOnline() === false;
+    var firstView = null;
+    if (connecting) {
+        var rejoining = _channelsRejoiningRooms();
+        if (rejoining.length) {
+            var waiting = _channelsListGroup(list, 'Joined');
+            rejoining.forEach(function(name) {
+                waiting.appendChild(_channelsBuildRoomRow({ name: name }, false, { rejoining: true }));
+            });
+        } else {
+            firstView = _channelsOnly('phone', _channelsEmptyState(_channelsFirstView()));
+            list.appendChild(firstView);
+        }
+    } else if (offline) {
+        var offlineGroup = _channelsListGroup(document.createElement('div'), 'Hubs');
+        offlineGroup.appendChild(_channelsListNote('Hubs you can join show here once you\u2019re online.'));
+        list.appendChild(_channelsOnly('desk', offlineGroup));
+        firstView = _channelsOnly('phone', _channelsEmptyState(_channelsFirstView()));
+        list.appendChild(firstView);
+    } else if (!hubs.length) {
+        var listening = _channelsListGroup(document.createElement('div'), 'Hubs nearby');
+        var wait = document.createElement('div');
+        wait.className = 'ch-wait';
+        var spin = document.createElement('span');
+        spin.className = 'ui-spin ui-spin--ring';
+        spin.setAttribute('aria-hidden', 'true');
+        var waitText = document.createElement('span');
+        waitText.textContent = _channelsListenWindowElapsed() ? 'No hubs heard yet' : 'Listening for hubs';
+        wait.appendChild(spin);
+        wait.appendChild(waitText);
+        listening.appendChild(wait);
+        list.appendChild(_channelsOnly('desk', listening));
+        firstView = _channelsOnly('phone', _channelsEmptyState(_channelsFirstView()));
+        list.appendChild(firstView);
+    } else {
+        var last = null;
+        if (heard.length) {
+            last = _channelsListGroup(list, 'Hubs nearby');
+            heard.forEach(function(hub) { last.appendChild(_channelsBuildHubRow(hub)); });
+        }
+        if (saved.length) {
+            last = _channelsListGroup(list, 'Saved');
+            saved.forEach(function(hub) { last.appendChild(_channelsBuildHubRow(hub)); });
+        }
+        last.appendChild(_channelsBuildAddHubRow());
+    }
+
+    var recentRooms = channelsRoomIndex.slice().sort(function(a, b) {
+        var bRecent = Number(b.latest_recorded_at_ms) || (Number(b.last_joined) || 0) * 1000;
+        var aRecent = Number(a.latest_recorded_at_ms) || (Number(a.last_joined) || 0) * 1000;
+        return bRecent - aRecent;
+    });
+    var alone = !!firstView && (connecting || !recentRooms.length);
+    // Only the first view: it centres in the pane (07-ui-components .ui-fill).
+    if (alone) firstView.classList.add('ui-fill');
+    if (!connecting && recentRooms.length) {
+        var device = _channelsListGroup(list, 'On this device');
+        recentRooms.forEach(function(entry) {
+            device.appendChild(_channelsBuildRoomRow({ name: entry.room_name }, true, {
+                hub_destination_hash: entry.hub_destination_hash,
+                has_history: !!entry.has_history,
+                topic: entry.topic,
+                latest_recorded_at_ms: entry.latest_recorded_at_ms,
+                hub_label: _channelsTimelineHubName(_channelsHubByDestination(
+                    entry.hub_destination_hash
+                ))
+            }));
+        });
+    }
+    return alone;
+}
+
+// The "N new messages" line: counted when a room opens, anchored to the first unread message.
+var _channelsNewMarker = null;
+
+function _channelsCaptureNewMarker(context) {
+    if (!context || !context.key) {
+        _channelsNewMarker = null;
+        return;
+    }
+    var unread = _channelsRoomUnreadState(context.hub_destination_hash, context.room_name);
+    _channelsNewMarker = unread.unread_count > 0
+        ? { key: context.key, count: unread.unread_count, anchor: '' }
+        : null;
+}
+
+function _channelsIsConversationItem(entry) {
+    var kind = entry && entry.item && (entry.item.kind || 'message');
+    return !!entry && !entry.item.ours &&
+        (kind === 'message' || kind === 'action' || kind === 'notice');
+}
+
+// The id of the message the new line sits above, resolved once its messages have loaded.
+function _channelsNewMarkerAnchor(context, entries) {
+    var marker = _channelsNewMarker;
+    if (!marker || !context || marker.key !== context.key) return '';
+    if (marker.anchor) return marker.anchor;
+    var seen = 0;
+    for (var i = entries.length - 1; i >= 0; i--) {
+        if (!_channelsIsConversationItem(entries[i])) continue;
+        seen += 1;
+        if (seen === marker.count || i === 0) {
+            marker.anchor = String(entries[i].item.id || '');
+            break;
+        }
+    }
+    if (!marker.anchor) {
+        for (var j = 0; j < entries.length; j++) {
+            if (_channelsIsConversationItem(entries[j])) {
+                marker.anchor = String(entries[j].item.id || '');
+                break;
+            }
+        }
+    }
+    return marker.anchor;
+}
+
+function _channelsBuildNewLine(count) {
+    var line = document.createElement('div');
+    line.className = 'ch-new';
+    line.setAttribute('role', 'separator');
+    line.textContent = count + (count === 1 ? ' new message' : ' new messages');
+    return line;
+}
+
+function _channelsRoomMeta(room, historyContext) {
+    if (room.phase === 'joining') return 'Join request sent \u00b7 awaiting hub';
+    if (room.phase === 'parting') return 'Leaving channel';
+    if (room.phase === 'error') return room.last_error || 'Join was not confirmed';
+    if (room.history_only && historyContext) {
+        return _channelsRememberedRoomTopic(
+            historyContext.hub_destination_hash,
+            room.name,
+            room.topic
+        ) || _channelsTimelineHubName(_channelsHubByDestination(
+            historyContext.hub_destination_hash
+        ));
+    }
+    var memberCount = Array.isArray(room.members) ? room.members.length : 0;
+    var parts = [];
+    if (memberCount) parts.push(memberCount + ' here');
+    if (room.topic) parts.push(room.topic);
+    return parts.length ? parts.join(' \u00b7 ') : _channelsHubName(channelsSnapshot.hub);
+}
+
+// While the hub link recovers, the room says so and the composer waits.
+function _channelsRenderRoomNotice(room) {
+    var slot = _channelsEl('channel-room-notice');
+    if (!slot) return;
+    slot.textContent = '';
+    var recovering = !!room && !room.history_only &&
+        (channelsSnapshot.phase === 'stale' || channelsSnapshot.phase === 'reconnecting');
+    slot.hidden = !recovering;
+    if (!recovering) return;
+    var notice = document.createElement('div');
+    notice.className = 'ui-notice ui-notice--warning';
+    notice.setAttribute('role', 'status');
+    _channelsAppendIcon(notice, 'alert');
+    var body = document.createElement('div');
+    body.className = 'ui-notice-body';
+    var lead = document.createElement('b');
+    lead.textContent = 'Reconnecting to ' + _channelsHubName(channelsSnapshot.hub) + '.';
+    var rest = document.createElement('span');
+    rest.textContent = ' You can keep reading. Sending resumes when the link is back.';
+    body.appendChild(lead);
+    body.appendChild(rest);
+    notice.appendChild(body);
+    slot.appendChild(notice);
+}
+
 function _channelsRenderRoom(scrollRestore) {
     var layout = _channelsEl('channels-layout');
     var header = _channelsEl('channel-room-header');
-    var compose = _channelsEl('channel-compose');
+    var compose = _channelsEl('channel-composer');
     var transcript = _channelsEl('channel-transcript');
+    var output = _channelsEl('channel-log');
     var room = _channelsSelectedRoomView();
-    if (!header || !transcript || !compose) return;
-    if (RS.chatScroll) RS.chatScroll.wire(transcript);
+    if (!header || !transcript || !output || !compose) return;
+    RS.chatScroll.wire(transcript);
     if (layout) layout.classList.toggle('has-active-room', !!room);
     if (layout) layout.classList.toggle('room-live', !!room && room.phase === 'joined');
 
     if (!room) {
         if (layout) layout.classList.remove('members-open');
+        _channelsSyncMembersToggle();
         header.hidden = true;
         compose.hidden = true;
-        _channelsRenderRoomEmpty(transcript);
+        _channelsRenderRoomNotice(null);
+        _channelsRenderRoomEmpty(output);
         _channelsRenderMembers(null);
         _channelsRenderedRoomKey = '';
+        _channelsNewMarker = null;
         return;
     }
 
@@ -2354,86 +2877,68 @@ function _channelsRenderRoom(scrollRestore) {
         : 'room|' + room.name;
     var roomChanged = _channelsRenderedRoomKey !== renderKey;
     _channelsRenderedRoomKey = renderKey;
+    if (roomChanged) {
+        _channelsCaptureNewMarker(historyContext);
+        if (_channelsReply && _channelsReply.room !== channelsActiveRoom) _channelsReply = null;
+        _channelsRenderReplyPreview();
+    }
 
     header.hidden = false;
     compose.hidden = room.phase !== 'joined';
     if (room.phase !== 'joined' && layout) layout.classList.remove('members-open');
-    var membersToggle = _channelsEl('channel-members-toggle');
-    if (membersToggle) membersToggle.hidden = room.phase !== 'joined';
-    var roomMenu = _channelsEl('channel-room-menu-btn');
-    if (roomMenu) roomMenu.hidden = false;
-    _channelsSetText('channel-room-title', _channelsRoomDisplayName(room.name));
-    var phase = _channelsEl('channel-room-phase');
-    if (phase) {
-        phase.dataset.phase = room.phase || 'joining';
-        phase.textContent = _channelsRoomPhaseLabel(room.phase);
-    }
-    var memberCount = Array.isArray(room.members) ? room.members.length : 0;
-    var roomMeta;
-    if (room.phase === 'joining') {
-        roomMeta = 'Join request sent \u00b7 awaiting hub';
-    } else if (room.phase === 'parting') {
-        roomMeta = 'Leaving channel';
-    } else if (room.phase === 'error') {
-        roomMeta = room.last_error || 'Join was not confirmed';
-    } else if (room.history_only && historyContext) {
-        roomMeta = _channelsRememberedRoomTopic(
-            historyContext.hub_destination_hash,
-            room.name,
-            room.topic
-        ) || _channelsTimelineHubName(_channelsHubByDestination(
-            historyContext.hub_destination_hash
-        ));
-    } else {
-        roomMeta = room.topic || (memberCount
-            ? memberCount + (memberCount === 1 ? ' person here' : ' people here')
-            : _channelsHubName(channelsSnapshot.hub));
-    }
-    _channelsSetText('channel-room-meta', roomMeta);
+    _channelsSyncMembersToggle();
+    var name = _channelsRoomDisplayName(room.name);
+    _channelsSetText('channel-room-title', name);
+    _channelsSetText('channel-room-meta', _channelsRoomMeta(room, historyContext));
+    var who = _channelsEl('channel-room-who');
+    if (who) who.setAttribute('aria-label', name + ', channel details');
+    _channelsRenderRoomNotice(room);
 
-    var scrollState = RS.chatScroll
-        ? RS.chatScroll.capture(transcript)
-        : { scrollTop: transcript.scrollTop, nearBottom: true, followLatest: true };
-    transcript.textContent = '';
+    var scrollState = RS.chatScroll.capture(transcript);
+    // The header sits in the scroller as a sticky head; messages render below it.
+    output.textContent = '';
+    var log = document.createElement('div');
+    log.className = 'ch-transcript';
+    output.appendChild(log);
     if (!room.history_only) {
         channelsSnapshot.notices.forEach(function(item) {
-            transcript.appendChild(_channelsBuildHubNotice(item));
+            log.appendChild(_channelsBuildHubNotice(item));
         });
     }
     if (historyContext && historyEntry) {
         var historyRail = _channelsBuildHistoryRail(historyContext, historyEntry);
-        if (historyRail) transcript.appendChild(historyRail);
+        if (historyRail) log.appendChild(historyRail);
     }
     var items = _channelsTimelineEntries(room, historyEntry);
     var renderedItems = _channelsGroupConsecutiveMessages(items);
     if (room.history_only && renderedItems.length) {
-        transcript.appendChild(_channelsBuildHistoryOnlyBanner(historyContext));
+        log.appendChild(_channelsBuildHistoryOnlyBanner(historyContext));
     } else if (room.phase !== 'joined' && !room.history_only) {
-        transcript.appendChild(_channelsBuildRoomTransition(room));
+        log.appendChild(_channelsBuildRoomTransition(room));
     }
     if (!renderedItems.length && room.history_only) {
-        transcript.appendChild(_channelsBuildHistoryEmpty(historyContext, historyEntry));
+        log.appendChild(_channelsBuildHistoryEmpty(historyContext, historyEntry));
     } else if (!renderedItems.length && room.phase === 'joined') {
-        var waiting = document.createElement('div');
-        waiting.className = 'channel-welcome-state';
-        var waitingTitle = document.createElement('h3');
-        waitingTitle.textContent = 'Ready when you are';
-        var waitingCopy = document.createElement('p');
-        waitingCopy.textContent = historyEntry && historyEntry.loading
-            ? 'Loading this device\u2019s recent activity\u2026'
-            : 'Messages will appear here as people post.';
-        waiting.appendChild(waitingTitle);
-        waiting.appendChild(waitingCopy);
-        transcript.appendChild(waiting);
+        log.appendChild(_channelsEmptyState({
+            quiet: true,
+            title: 'Ready when you are',
+            body: historyEntry && historyEntry.loading
+                ? 'Loading this device\u2019s recent activity\u2026'
+                : 'Messages will appear here as people post.'
+        }));
     } else if (renderedItems.length) {
+        var anchor = _channelsNewMarkerAnchor(historyContext, renderedItems);
         var previousDay = null;
         renderedItems.forEach(function(entry) {
             var day = _channelsDayKey(entry.item);
             if (day && day !== previousDay) {
-                transcript.appendChild(_channelsBuildDaySeparator(entry.item));
+                log.appendChild(_channelsBuildDaySeparator(entry.item));
                 previousDay = day;
             }
-            transcript.appendChild(_channelsBuildTranscriptItem(
+            if (anchor && String(entry.item.id || '') === anchor) {
+                log.appendChild(_channelsBuildNewLine(_channelsNewMarker.count));
+            }
+            log.appendChild(_channelsBuildTranscriptItem(
                 entry.item,
                 entry.hubNotice,
                 entry.messageGroup
@@ -2441,18 +2946,12 @@ function _channelsRenderRoom(scrollRestore) {
         });
     }
     if (scrollRestore && scrollRestore.key === (historyContext && historyContext.key)) {
-        var restoredTop = scrollRestore.scroll_top +
-            Math.max(0, transcript.scrollHeight - scrollRestore.scroll_height);
-        if (RS.chatScroll) RS.chatScroll.setTop(transcript, restoredTop);
-        else transcript.scrollTop = restoredTop;
-    } else if (RS.chatScroll) {
+        RS.chatScroll.setTop(transcript, scrollRestore.scroll_top +
+            Math.max(0, transcript.scrollHeight - scrollRestore.scroll_height));
+    } else {
         RS.chatScroll.applyAfterRender(transcript, scrollState, {
             forceScrollBottom: roomChanged
         });
-    } else if (scrollState.nearBottom || roomChanged) {
-        transcript.scrollTop = transcript.scrollHeight;
-    } else {
-        transcript.scrollTop = scrollState.scrollTop;
     }
     _channelsRenderMembers(room.history_only ? null : room);
     _channelsUpdateComposer();
@@ -2552,7 +3051,7 @@ function _channelsBuildHistoryRail(context, entry) {
     if (entry.error || entry.has_more) {
         var action = document.createElement('button');
         action.type = 'button';
-        action.className = 'channel-history-action';
+        action.className = 'ui-btn ui-btn--sm channel-history-action';
         action.disabled = entry.loading;
         action.textContent = entry.loading
             ? 'Loading\u2026'
@@ -2574,7 +3073,7 @@ function _channelsHistoryActionButton(context) {
             String(context.hub_destination_hash || '').toLowerCase();
     var button = document.createElement('button');
     button.type = 'button';
-    button.className = 'nr-btn nr-btn-secondary nr-btn-sm';
+    button.className = 'ui-btn ui-btn--sm';
     button.textContent = sameHub ? 'Rejoin channel' : 'Connect to hub';
     button.addEventListener('click', function() {
         if (sameHub) {
@@ -2589,9 +3088,11 @@ function _channelsHistoryActionButton(context) {
 }
 
 function _channelsBuildHistoryOnlyBanner(context) {
-    var banner = document.createElement('aside');
-    banner.className = 'channel-history-banner';
-    var copy = document.createElement('span');
+    var banner = document.createElement('div');
+    banner.className = 'ui-notice channel-history-banner';
+    _channelsAppendIcon(banner, 'info');
+    var copy = document.createElement('div');
+    copy.className = 'ui-notice-body';
     copy.textContent = 'Not currently joined.';
     banner.appendChild(copy);
     banner.appendChild(_channelsHistoryActionButton(context));
@@ -2599,23 +3100,23 @@ function _channelsBuildHistoryOnlyBanner(context) {
 }
 
 function _channelsBuildHistoryEmpty(context, entry) {
-    var state = document.createElement('div');
-    state.className = 'channel-welcome-state channel-history-empty';
-    var title = document.createElement('h3');
-    var copy = document.createElement('p');
+    var view = { quiet: true };
     if (entry && entry.loading) {
-        title.textContent = 'Loading history\u2026';
-        copy.textContent = 'Recent messages will appear in a moment.';
+        view.title = 'Loading history\u2026';
+        view.body = 'Recent messages will appear in a moment.';
     } else if (entry && entry.error) {
-        title.textContent = 'History is temporarily unavailable';
-        copy.textContent = 'Try again in a moment.';
+        view.title = 'History is temporarily unavailable';
+        view.body = 'Try again in a moment.';
     } else {
-        title.textContent = 'No messages yet';
-        copy.textContent = 'Messages you receive in this channel will appear here.';
+        view.title = 'No messages yet';
+        view.body = 'Messages you receive in this channel will appear here.';
     }
-    state.appendChild(title);
-    state.appendChild(copy);
-    state.appendChild(_channelsHistoryActionButton(context));
+    var state = _channelsEmptyState(view);
+    state.classList.add('channel-history-empty');
+    var actions = document.createElement('div');
+    actions.className = 'ui-empty-actions';
+    actions.appendChild(_channelsHistoryActionButton(context));
+    state.appendChild(actions);
     return state;
 }
 
@@ -2633,32 +3134,10 @@ function _channelsDayKey(item) {
 }
 
 function _channelsBuildDaySeparator(item) {
-    var timestamp = _channelsActivityTime(item);
-    var date = new Date(timestamp);
-    var today = new Date();
-    var yesterday = new Date(
-        today.getFullYear(),
-        today.getMonth(),
-        today.getDate() - 1
-    );
-    var label;
-    if (_channelsDayKey({ recorded_at_ms: today.getTime() }) === _channelsDayKey(item)) {
-        label = 'Today';
-    } else if (_channelsDayKey({ recorded_at_ms: yesterday.getTime() }) === _channelsDayKey(item)) {
-        label = 'Yesterday';
-    } else {
-        label = date.toLocaleDateString([], {
-            month: 'short',
-            day: 'numeric',
-            year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric'
-        });
-    }
     var separator = document.createElement('div');
-    separator.className = 'channel-day-separator';
+    separator.className = 'ch-day';
     separator.setAttribute('role', 'separator');
-    var text = document.createElement('span');
-    text.textContent = label;
-    separator.appendChild(text);
+    separator.textContent = RS.kit.time.date(_channelsActivityTime(item));
     return separator;
 }
 
@@ -2710,7 +3189,7 @@ function _channelsBuildRoomTransition(room) {
         if (room.phase === 'error') {
             var retry = document.createElement('button');
             retry.type = 'button';
-            retry.className = 'nr-btn nr-btn-primary nr-btn-sm';
+            retry.className = 'ui-btn ui-btn--primary ui-btn--sm';
             retry.dataset.channelAction = 'retry-room';
             retry.dataset.room = room.name;
             retry.textContent = 'Try again';
@@ -2718,7 +3197,7 @@ function _channelsBuildRoomTransition(room) {
         }
         var cancel = document.createElement('button');
         cancel.type = 'button';
-        cancel.className = 'nr-btn nr-btn-secondary nr-btn-sm';
+        cancel.className = 'ui-btn ui-btn--sm';
         cancel.dataset.channelAction = 'leave-room';
         cancel.dataset.room = room.name;
         cancel.textContent = room.phase === 'joining' ? 'Cancel join' : 'Leave channel';
@@ -2728,82 +3207,30 @@ function _channelsBuildRoomTransition(room) {
     return card;
 }
 
-function _channelsRenderRoomEmpty(transcript) {
-    transcript.textContent = '';
-    var state = document.createElement('div');
-    state.className = 'channel-welcome-state';
-    var mark = document.createElement('div');
-    mark.className = 'channel-welcome-mark';
-    mark.innerHTML = _channelsRadioIcon().replace('width="18" height="18"', 'width="48" height="48"');
-    var title = document.createElement('h3');
-    var copy = document.createElement('p');
-    var button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'nr-btn nr-btn-primary';
-    var secondary = null;
-    var hubGreeting = null;
-
-    if (_channelsIsConnecting()) {
-        title.textContent = _channelsPhaseLabel(channelsSnapshot.phase) + '\u2026';
-        copy.textContent = 'Ratspeak is establishing an authenticated Reticulum Link and waiting for the hub to welcome this session.';
-        button.className = 'nr-btn nr-btn-secondary';
-        button.dataset.channelAction = 'disconnect';
-        button.textContent = 'Cancel';
-    } else if (_channelsIsConnected()) {
-        var profile = _channelsHubProfileModel();
-        state.classList.add('channel-hub-home-state');
-        title.textContent = profile.display_name;
-        copy.textContent = 'Connected' +
+function _channelsRenderRoomEmpty(output) {
+    output.textContent = '';
+    if (!_channelsIsConnected()) {
+        output.appendChild(_channelsEmptyState(_channelsFirstView()));
+        return;
+    }
+    var profile = _channelsHubProfileModel();
+    var home = document.createElement('div');
+    home.className = 'channel-hub-home';
+    home.appendChild(_channelsEmptyState({
+        tile: { text: _channelsHubMonogram(profile.hub), tone: CHANNEL_HUB_TONES[Number(_channelsIdentityTone(profile.destination_hash))] || '' },
+        title: profile.display_name,
+        body: 'Connected' +
             (profile.hops == null
                 ? ''
-                : ' \u00b7 ' + profile.hops +
-                    (profile.hops === 1 ? ' hop' : ' hops')) +
-            ' \u00b7 ' + profile.directory.summary;
-        button.dataset.channelAction = 'join';
-        button.textContent = 'Browse channels';
-        secondary = document.createElement('button');
-        secondary.type = 'button';
-        secondary.className = 'nr-btn nr-btn-secondary';
-        secondary.dataset.channelAction = 'hub-info';
-        secondary.textContent = 'Hub information';
-        if (profile.greeting) {
-            hubGreeting = _channelsBuildHubGreeting(profile.greeting);
-        }
-    } else if (channelsSnapshot.phase === 'error') {
-        title.textContent = 'The channel session ended';
-        copy.textContent = channelsSnapshot.last_error || 'The channel Link closed. Reconnect when you are ready.';
-        button.dataset.channelAction = 'connect';
-        button.textContent = 'Reconnect';
-    } else {
-        if (_channelsOwnedHubReady()) {
-            title.textContent = 'Open your hub';
-            copy.textContent = 'Enter as the owner, then create or join a channel.';
-            button.dataset.channelAction = 'open-owned-hub';
-            button.textContent = 'Open hub';
-        } else {
-            title.textContent = 'Join a conversation';
-            copy.textContent = 'Connect to a trusted hub, then choose a channel.';
-            button.dataset.channelAction = 'connect';
-            button.textContent = 'Find a hub';
-        }
-    }
-    state.appendChild(mark);
-    state.appendChild(title);
-    state.appendChild(copy);
-    var actions = document.createElement('div');
-    actions.className = 'channel-welcome-actions';
-    actions.appendChild(button);
-    if (secondary) actions.appendChild(secondary);
-    state.appendChild(actions);
-    if (_channelsIsConnected()) {
-        var home = document.createElement('div');
-        home.className = 'channel-hub-home';
-        home.appendChild(state);
-        if (hubGreeting) home.appendChild(hubGreeting);
-        transcript.appendChild(home);
-    } else {
-        transcript.appendChild(state);
-    }
+                : ' \u00b7 ' + profile.hops + (profile.hops === 1 ? ' hop' : ' hops')) +
+            ' \u00b7 ' + profile.directory.summary,
+        actions: [
+            { text: 'Browse channels', action: 'join', kind: 'primary' },
+            { text: 'Hub details', action: 'hub-info' }
+        ]
+    }));
+    if (profile.greeting) home.appendChild(_channelsBuildHubGreeting(profile.greeting));
+    output.appendChild(home);
 }
 
 function _channelsBuildHubGreeting(item, compact) {
@@ -2818,7 +3245,7 @@ function _channelsBuildHubGreeting(item, compact) {
     var heading = document.createElement('div');
     heading.className = 'channel-hub-greeting-heading';
     var label = document.createElement('span');
-    label.className = 'channel-hub-notice-label';
+    label.className = 'ui-tag';
     label.textContent = 'Hub welcome';
     var hub = document.createElement('span');
     hub.className = 'channel-hub-greeting-source';
@@ -2851,41 +3278,22 @@ function _channelsBuildHubNotice(item) {
     var heading = document.createElement('div');
     heading.className = 'channel-hub-notice-heading';
     var label = document.createElement('span');
-    label.className = 'channel-hub-notice-label';
+    label.className = 'ui-tag';
     label.textContent = 'Hub';
-    var time = document.createElement('time');
-    time.className = 'channel-event-time';
-    time.dateTime = _channelsDisplayDate(item.timestamp_ms).toISOString();
-    time.textContent = _channelsFormatTime(item.timestamp_ms);
-    var meta = document.createElement('span');
-    meta.className = 'channel-event-meta';
-    var quote = _channelsBuildQuoteButton(item, 'Hub');
-    if (quote) meta.appendChild(quote);
-    meta.appendChild(time);
+    var time = document.createElement('span');
+    time.className = 'ui-time';
+    time.textContent = RS.kit.time.clock(_channelsDisplayTime(item.timestamp_ms));
+    time.title = RS.kit.time.full(_channelsDisplayTime(item.timestamp_ms));
+    heading.appendChild(label);
+    heading.appendChild(time);
     var body = document.createElement('div');
     body.className = 'channel-hub-notice-text';
     body.textContent = item.text || '';
-    heading.appendChild(label);
-    heading.appendChild(meta);
     notice.appendChild(heading);
     notice.appendChild(body);
+    var actions = _channelsBuildMessageActions(item, 'Hub');
+    if (actions) notice.appendChild(actions);
     return notice;
-}
-
-function _channelsBuildQuoteButton(item, authorText) {
-    if (!_channelsCanCompose() || !item ||
-            ['message', 'action', 'notice'].indexOf(item.kind || 'message') === -1 ||
-            !String(item.text || '').trim()) return null;
-    var button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'channel-quote-button';
-    button.title = 'Quote in reply';
-    button.setAttribute('aria-label', 'Quote ' + authorText + ' in reply');
-    button.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg>';
-    button.addEventListener('click', function() {
-        _channelsInsertQuote(item, authorText);
-    });
-    return button;
 }
 
 function _channelsBindTouchReplyAction(event, item, authorText) {
@@ -2893,39 +3301,52 @@ function _channelsBindTouchReplyAction(event, item, authorText) {
             typeof RS.gestures.attachLongPress !== 'function') return;
     RS.gestures.attachLongPress(event, {
         duration: 500,
-        moveCancelPx: 12,
         hapticStages: [{ at: 0.55, level: 'light' }],
-        preventDefaultOnStart: true,
         onFire: function() {
-            if (typeof actionPopover !== 'function') {
-                _channelsInsertQuote(item, authorText);
-                return;
+            var actions = [];
+            if (_channelsCanCompose()) {
+                actions.push({ label: 'Reply', icon: 'reply',
+                    onSelect: function() { _channelsInsertQuote(item, authorText); } });
             }
-            var actions = [{
-                label: 'Quote in reply',
-                icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg>',
-                onSelect: function() { _channelsInsertQuote(item, authorText); }
-            }];
             if (!item.ours) {
-                actions.push({
-                    label: 'Report',
-                    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4"/><path d="M5 4h11l-1 4 1 4H5"/></svg>',
-                    onSelect: function() {
-                        _channelsOpenReportSheet({
-                            nickname: authorText,
-                            identityHash: item.source_hash,
-                            lxmfAddress: item.source_lxmf_hash,
-                            messageId: item.id,
-                            messageText: item.text,
-                            timestampMs: item.timestamp_ms,
-                            room: channelsActiveRoom
-                        });
-                    }
-                });
+                actions.push({ label: 'Report', icon: 'flag', danger: true,
+                    onSelect: function() { _channelsReportMessage(item, authorText); } });
             }
-            actionPopover(event, actions);
+            if (!actions.length) return;
+            var text = event.querySelector('.ch-msg-text') || event;
+            RS.kit.menu(event, {
+                title: 'Message from ' + authorText, items: actions, align: 'start', keepFocus: true,
+                around: {
+                    el: event,
+                    // The card lines up with the text, not the avatar.
+                    rect: function() {
+                        var r = event.getBoundingClientRect();
+                        var t = text.getBoundingClientRect();
+                        return { top: r.top, bottom: r.bottom, left: t.left, right: t.right };
+                    },
+                    band: _channelsMessageActionBand,
+                    scroller: _channelsEl('channel-transcript')
+                }
+            });
         }
     });
+}
+
+// The transcript in view: below the sticky room head, above the composer and keyboard.
+function _channelsMessageActionBand() {
+    var vv = window.visualViewport;
+    var top = vv ? vv.offsetTop : 0;
+    var bottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+    var transcript = _channelsEl('channel-transcript');
+    if (transcript) {
+        var r = transcript.getBoundingClientRect();
+        top = Math.max(top, r.top);
+        bottom = Math.min(bottom, r.bottom);
+        var head = transcript.querySelector('.ch-room-head');
+        var h = head ? head.getBoundingClientRect() : null;
+        if (h && h.height > 0) top = Math.max(top, h.bottom);
+    }
+    return { top: top + 8, bottom: bottom - 8 };
 }
 
 function _channelsIsRemotePresenceItem(item) {
@@ -2986,84 +3407,141 @@ function _channelsGroupConsecutiveMessages(entries) {
     });
 }
 
+function _channelsReportMessage(item, authorText) {
+    _channelsOpenReportSheet({
+        nickname: authorText,
+        identityHash: item.source_hash,
+        lxmfAddress: item.source_lxmf_hash,
+        messageId: item.id,
+        messageText: item.text,
+        timestampMs: item.timestamp_ms,
+        room: channelsActiveRoom
+    });
+}
+
+
+// Reply and Report in a hover toolbar on desktop; touch reaches them by long press.
+function _channelsBuildMessageActions(item, authorText) {
+    var canReply = _channelsCanCompose() && !!item &&
+        ['message', 'action', 'notice'].indexOf(item.kind || 'message') !== -1 &&
+        !!String(item.text || '').trim();
+    var canReport = !!item && !item.ours && authorText !== 'Hub';
+    if (!canReply && !canReport) return null;
+    var bar = document.createElement('div');
+    bar.className = 'ch-msg-actions';
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', 'Message actions');
+    function action(icon, label, title, handler) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ui-icon-btn ui-icon-btn--sm';
+        button.setAttribute('aria-label', label);
+        button.title = title;
+        _channelsAppendIcon(button, icon);
+        button.addEventListener('click', function(event) {
+            event.preventDefault();
+            event.stopPropagation();
+            handler();
+        });
+        bar.appendChild(button);
+    }
+    if (canReply) {
+        action('reply', 'Reply to ' + authorText, 'Reply', function() {
+            _channelsInsertQuote(item, authorText);
+        });
+    }
+    if (canReport) {
+        action('flag', 'Report message from ' + authorText, 'Report', function() {
+            _channelsReportMessage(item, authorText);
+        });
+    }
+    return bar;
+}
+
+
+// Message text with each @name marked; your own name stands out.
+function _channelsAppendMessageText(target, text) {
+    var self = String(channelsSnapshot.nickname || '').trim().toLowerCase();
+    var pattern = /@[^\s@]+/g;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+        var start = match.index;
+        if (start > 0 && !/\s/.test(text.charAt(start - 1))) continue;
+        var token = match[0].replace(/[.,:;!?)\]}'"\u2019]+$/, '');
+        if (token.length < 2) continue;
+        if (start > last) target.appendChild(document.createTextNode(text.slice(last, start)));
+        var mention = document.createElement('span');
+        mention.className = 'ch-at' + (self && token.slice(1).toLowerCase() === self ? ' is-you' : '');
+        mention.textContent = token;
+        target.appendChild(mention);
+        last = start + token.length;
+        pattern.lastIndex = last;
+    }
+    if (last < text.length) target.appendChild(document.createTextNode(text.slice(last)));
+}
+
 function _channelsBuildTranscriptItem(item, hubNotice, messageGroup) {
     var kind = item.kind || 'message';
     if (kind === 'join' || kind === 'part' || kind === 'error' || kind === 'system') {
-        var system = document.createElement('div');
-        system.className = 'channel-system-event' + (kind === 'error' ? ' error' : '');
-        system.textContent = item.text || '';
+        var system = document.createElement('p');
+        system.className = 'ch-sys' + (kind === 'error' ? ' is-error' : '');
+        var systemText = document.createElement('span');
+        systemText.textContent = item.text || '';
+        system.appendChild(systemText);
+        var at = _channelsActivityTime(item);
+        if (at) {
+            var systemTime = document.createElement('span');
+            systemTime.className = 'ui-time';
+            systemTime.textContent = RS.kit.time.clock(at);
+            systemTime.title = RS.kit.time.full(at);
+            system.appendChild(systemTime);
+        }
         return system;
     }
     if (hubNotice || _channelsIsHubNotice(item)) return _channelsBuildHubNotice(item);
 
-    var event = document.createElement('article');
+    var continued = messageGroup === 'middle' || messageGroup === 'end';
     var mentioned = !!item.mentioned && !item.ours;
-    event.className = 'channel-event ' + kind +
-        (item.ours ? ' ours' : '') + (mentioned ? ' mentioned' : '') +
-        (messageGroup && messageGroup !== 'single'
-            ? ' message-group-' + messageGroup
-            : '');
     var authorText = item.nickname || (item.ours ? (channelsSnapshot.nickname || 'You') : _channelsShortHash(item.source_hash)) || 'Hub';
+    var event = document.createElement('article');
+    event.className = 'ch-msg' + (continued ? ' ch-msg--cont' : '') +
+        (mentioned ? ' is-mention' : '') + (item.ours ? ' is-ours' : '') +
+        (kind === 'action' ? ' is-action' : '');
+    event.setAttribute('aria-label', authorText + (mentioned ? ', mentions you' : ''));
+    if (continued) event.title = RS.kit.time.full(_channelsDisplayTime(item.timestamp_ms));
 
     var avatar = document.createElement('span');
-    avatar.className = 'channel-event-avatar';
+    avatar.className = 'ui-avatar ui-avatar--32 channel-event-avatar';
     _channelsPopulateIdentityAvatar(
         avatar,
         _channelsIdentityAvatarSeed(item.source_hash, item.source_lxmf_hash, !!item.ours),
         32,
         authorText
     );
-
-    var author = document.createElement('span');
-    author.className = 'channel-event-author';
-    var authorLabel = document.createElement('span');
-    authorLabel.textContent = item.ours ? authorText + ' (you)' : authorText;
-    author.appendChild(authorLabel);
-    if (mentioned) {
-        var mentionMarker = document.createElement('span');
-        mentionMarker.className = 'channel-mention-marker';
-        mentionMarker.textContent = 'Mention';
-        author.appendChild(mentionMarker);
-    }
-    var time = document.createElement('time');
-    time.className = 'channel-event-time';
-    time.dateTime = _channelsDisplayDate(item.timestamp_ms).toISOString();
-    time.textContent = _channelsFormatTime(item.timestamp_ms);
-    var meta = document.createElement('span');
-    meta.className = 'channel-event-meta';
-    var quote = _channelsBuildQuoteButton(item, authorText);
-    if (quote) meta.appendChild(quote);
-    if (!item.ours) {
-        var report = document.createElement('button');
-        report.type = 'button';
-        report.className = 'channel-event-report';
-        report.title = 'Report message';
-        report.setAttribute('aria-label', 'Report message from ' + authorText);
-        report.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4"/><path d="M5 4h11l-1 4 1 4H5"/></svg>';
-        report.addEventListener('click', function(event) {
-            event.preventDefault();
-            event.stopPropagation();
-            _channelsOpenReportSheet({
-                nickname: authorText,
-                identityHash: item.source_hash,
-                lxmfAddress: item.source_lxmf_hash,
-                messageId: item.id,
-                messageText: item.text,
-                timestampMs: item.timestamp_ms,
-                room: channelsActiveRoom
-            });
-        });
-        meta.appendChild(report);
-    }
-    meta.appendChild(time);
-    var body = document.createElement('div');
-    body.className = 'channel-event-text';
-    body.textContent = kind === 'action' ? authorText + ' ' + (item.text || '') : (item.text || '');
-
     event.appendChild(avatar);
-    event.appendChild(author);
-    event.appendChild(meta);
+
+    if (!continued) {
+        var head = document.createElement('div');
+        head.className = 'ch-msg-head';
+        var author = document.createElement('span');
+        author.className = 'ch-msg-author';
+        author.textContent = authorText;
+        var time = document.createElement('time');
+        time.className = 'ui-time';
+        time.dateTime = _channelsDisplayDate(item.timestamp_ms).toISOString();
+        time.textContent = RS.kit.time.clock(_channelsDisplayTime(item.timestamp_ms));
+        time.title = RS.kit.time.full(_channelsDisplayTime(item.timestamp_ms));
+        head.appendChild(author);
+        head.appendChild(time);
+        event.appendChild(head);
+    }
+    var body = document.createElement('p');
+    body.className = 'ch-msg-text';
+    _channelsAppendMessageText(body, kind === 'action' ? authorText + ' ' + (item.text || '') : (item.text || ''));
     event.appendChild(body);
+    var actions = _channelsBuildMessageActions(item, authorText);
+    if (actions) event.appendChild(actions);
     _channelsBindTouchReplyAction(event, item, authorText);
     return event;
 }
@@ -3360,37 +3838,6 @@ function _channelsMemberDetails(member) {
     };
 }
 
-function _channelsMemberDetailField(labelText, value, copyLabel) {
-    var row = document.createElement('div');
-    row.className = 'channel-room-detail channel-member-detail-field';
-    if (copyLabel) row.classList.add('copyable');
-    var label = document.createElement('span');
-    label.textContent = labelText;
-    var valueWrap = document.createElement('span');
-    valueWrap.className = 'channel-member-detail-value';
-    var copy = document.createElement('strong');
-    copy.textContent = value;
-    if (labelText === 'Identity hash' || labelText === 'LXMF address') copy.classList.add('mono');
-    valueWrap.appendChild(copy);
-    if (copyLabel) {
-        var copyButton = document.createElement('button');
-        copyButton.type = 'button';
-        copyButton.className = 'channel-member-copy-button';
-        copyButton.title = 'Copy ' + copyLabel.toLowerCase();
-        copyButton.setAttribute('aria-label', 'Copy ' + copyLabel.toLowerCase());
-        copyButton.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
-        copyButton.addEventListener('click', function() {
-            RS.copyText(value).then(function(ok) {
-                if (ok && typeof showCopyConfirmationToast === 'function') showCopyConfirmationToast(copyLabel);
-            });
-        });
-        valueWrap.appendChild(copyButton);
-    }
-    row.appendChild(label);
-    row.appendChild(valueWrap);
-    return row;
-}
-
 function _channelsOpenReportSheet(context) {
     context = context || {};
     if (typeof _rsBuildSheet !== 'function') return;
@@ -3405,7 +3852,7 @@ function _channelsOpenReportSheet(context) {
     var messageId = String(context.messageId || '').trim();
     var timestampMs = Number(context.timestampMs) || 0;
 
-    var built = _rsBuildSheet({ title: 'Report channel content' }, function() {});
+    var built = _rsBuildSheet({ title: 'Report channel content', size: 'md' }, function() {});
     built.sheet.classList.add('channel-report-sheet');
     var explanation = document.createElement('p');
     explanation.className = 'channel-report-explanation';
@@ -3449,12 +3896,12 @@ function _channelsOpenReportSheet(context) {
 
     var cancel = document.createElement('button');
     cancel.type = 'button';
-    cancel.className = 'nr-btn nr-btn-secondary';
+    cancel.className = 'ui-btn ui-btn--quiet ui-desk-only';
     cancel.textContent = 'Cancel';
     cancel.addEventListener('click', function() { built.dismiss(); });
     var prepare = document.createElement('button');
     prepare.type = 'button';
-    prepare.className = 'nr-btn nr-btn-primary';
+    prepare.className = 'ui-btn ui-btn--primary';
     prepare.textContent = 'Prepare email';
     prepare.addEventListener('click', function() {
         var lines = [
@@ -3493,208 +3940,206 @@ function _channelsOpenReportSheet(context) {
     _channelsPresentSheet(built, prepare);
 }
 
-function _channelsAppendMemberDetail(room, member, container, options) {
-    options = options || {};
-    var details = _channelsMemberDetails(member);
-    var channelName = _channelsMemberName(member);
-    var avatarSize = Number(options.avatarSize) || 52;
-    var closeDetail = typeof options.close === 'function'
-        ? options.close
-        : channelsCloseMemberPane;
+var CHANNEL_SEEN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-    var hero = document.createElement('div');
-    hero.className = 'channel-member-detail-hero';
-    var avatar = document.createElement('div');
-    avatar.className = 'channel-member-detail-avatar';
+// "Here now" is who the hub reports (and who just dropped while it reconnects);
+// "Seen here" is everyone else active in this channel in the last day.
+function _channelsMemberGroups(room) {
+    var model = _channelsMemberRosterModel(room);
+    var since = Date.now() - CHANNEL_SEEN_WINDOW_MS;
+    return {
+        here: model.visible.concat(model.continuity),
+        seen: model.seen.filter(function(member) {
+            return Number(member.last_seen_at_ms) >= since;
+        })
+    };
+}
+
+function _channelsMemberPresence(member, here) {
+    if (!here || member.is_self) return '';
+    var peer = _channelsPeerForIdentity(member.identity_hash);
+    return peer && RS.kit.presenceFor(peer.last_seen) === 'active' ? 'active' : '';
+}
+
+function _channelsMemberAvatar(member, size, presence) {
+    var avatar = document.createElement('span');
+    avatar.className = 'ui-avatar ui-avatar--' + size + ' channel-member-avatar';
     _channelsPopulateIdentityAvatar(
         avatar,
-        details.lxmfAddress || '',
-        avatarSize,
-        channelName
+        _channelsIdentityAvatarSeed(member.identity_hash, member.lxmf_hash, !!member.is_self),
+        size,
+        _channelsMemberListName(member)
     );
-    var heroCopy = document.createElement('div');
-    heroCopy.className = 'channel-member-detail-hero-copy';
-    var name = document.createElement('strong');
-    name.textContent = channelName;
-    var presence = document.createElement('span');
-    presence.textContent = (member._seen
-        ? 'Seen in '
-        : (member._continuity ? 'Recently visible in ' : 'Visible in ')) +
-        _channelsRoomDisplayName(room.name);
-    heroCopy.appendChild(name);
-    heroCopy.appendChild(presence);
+    if (presence) {
+        var dot = document.createElement('span');
+        dot.className = 'ui-presence';
+        dot.setAttribute('role', 'img');
+        dot.setAttribute('aria-label', 'Active');
+        avatar.removeAttribute('aria-hidden');
+        avatar.appendChild(dot);
+    }
+    return avatar;
+}
+
+function _channelsAppendMemberDetail(room, member, container) {
+    var details = _channelsMemberDetails(member);
+    var channelName = _channelsMemberName(member);
+    var here = !member._seen;
+
+    var hero = document.createElement('div');
+    hero.className = 'ch-member';
+    hero.appendChild(_channelsMemberAvatar(member, 64, _channelsMemberPresence(member, here)));
+    var name = document.createElement('h3');
+    name.textContent = details.knownName || channelName;
+    hero.appendChild(name);
+    var status = document.createElement('span');
+    status.className = 'ui-status';
+    var dot = document.createElement('span');
+    dot.className = 'ui-dot' + (here ? ' ui-dot--online' : '');
+    dot.setAttribute('aria-hidden', 'true');
+    status.appendChild(dot);
+    var statusText = document.createElement('span');
+    statusText.textContent = here
+        ? 'Here now as ' + channelName
+        : 'Seen ' + RS.kit.time.sentence(member.last_seen_at_ms) + ' as ' + channelName;
+    status.appendChild(statusText);
+    hero.appendChild(status);
     if (member.is_self) {
         var you = document.createElement('span');
-        you.className = 'channel-member-you';
+        you.className = 'ui-tag';
         you.textContent = 'You';
-        heroCopy.appendChild(you);
+        hero.appendChild(you);
     }
-    hero.appendChild(avatar);
-    hero.appendChild(heroCopy);
+
+    if (!member.is_self) {
+        var actions = document.createElement('div');
+        actions.className = 'ch-member-actions';
+        if (details.lxmfAddress && typeof openConversationWith === 'function') {
+            var message = document.createElement('button');
+            message.type = 'button';
+            message.className = 'ui-btn ui-btn--primary';
+            _channelsAppendIcon(message, 'message');
+            message.appendChild(document.createTextNode('Message'));
+            message.addEventListener('click', function() {
+                channelsCloseMemberPane();
+                openConversationWith(details.lxmfAddress);
+            });
+            actions.appendChild(message);
+        }
+        var mention = document.createElement('button');
+        mention.type = 'button';
+        mention.className = 'ui-btn';
+        mention.textContent = 'Mention';
+        mention.disabled = !_channelsCanCompose();
+        mention.addEventListener('click', function() {
+            if (_channelsInsertMemberMention(member)) channelsCloseMemberPane();
+        });
+        actions.appendChild(mention);
+        hero.appendChild(actions);
+    }
     container.appendChild(hero);
 
-    var fields = document.createElement('div');
-    fields.className = 'channel-room-details channel-member-detail-fields';
-    fields.appendChild(_channelsMemberDetailField('Channel name', channelName));
-    if (details.knownName && details.knownName.toLowerCase() !== channelName.toLowerCase()) {
-        fields.appendChild(_channelsMemberDetailField('Known as', details.knownName));
-    }
-    if (details.identityHash) {
-        fields.appendChild(_channelsMemberDetailField('Identity hash', details.identityHash, 'Identity hash'));
+    var facts = document.createElement('div');
+    facts.className = 'ch-member-facts';
+    var list = document.createElement('dl');
+    list.className = 'ui-dl';
+    function fact(label, value, html) {
+        var term = document.createElement('dt');
+        term.textContent = label;
+        var detail = document.createElement('dd');
+        if (html) detail.innerHTML = html;
+        else detail.textContent = value;
+        list.appendChild(term);
+        list.appendChild(detail);
     }
     if (details.lxmfAddress) {
-        fields.appendChild(_channelsMemberDetailField('LXMF address', details.lxmfAddress, 'LXMF address'));
+        fact('LXMF address', '', RS.kit.hash.copy(details.lxmfAddress, { form: 'full', noun: 'LXMF address' }));
     }
-    if (details.profileStatus) {
-        fields.appendChild(_channelsMemberDetailField('Status', details.profileStatus));
-    }
+    if (details.profileStatus) fact('Status', details.profileStatus);
     if (details.peer && details.peer.last_seen != null) {
-        var lastHeard = typeof formatLastHeard === 'function'
-            ? formatLastHeard(details.peer.last_seen)
-            : new Date(details.peer.last_seen * 1000).toLocaleString();
-        fields.appendChild(_channelsMemberDetailField('Last heard', lastHeard));
+        fact('Last heard', RS.kit.time.sentence(details.peer.last_seen));
     }
-    if (details.peer && details.peer.route_label) {
-        fields.appendChild(_channelsMemberDetailField('Route', details.peer.route_label));
+    if (details.peer) fact('In your contacts', details.peer.is_contact ? 'Yes' : 'No');
+    if (list.children.length) {
+        facts.appendChild(list);
+        container.appendChild(facts);
     }
-    if (details.peer) {
-        fields.appendChild(_channelsMemberDetailField('Saved contact', details.peer.is_contact ? 'Yes' : 'No'));
-    }
-    container.appendChild(fields);
-
     if (!details.identityHash || !details.lxmfAddress) {
         var hint = document.createElement('p');
-        hint.className = 'channel-member-detail-note';
+        hint.className = 'ch-member-note';
         hint.textContent = !details.identityHash
             ? 'This hub supplied only a channel nickname, so an LXMF address and identity avatar are unavailable.'
             : 'No known LXMF address for this identity yet.';
         container.appendChild(hint);
     }
 
-    var hasActions = false;
-    if (!member.is_self) {
-        hasActions = true;
-        var actions = document.createElement('div');
-        actions.className = 'channel-member-detail-actions entity-action-grid';
-        var mention = document.createElement('button');
-        mention.type = 'button';
-        mention.className = 'nr-btn entity-action-btn';
-        mention.disabled = !_channelsCanCompose();
-        mention.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.9 7.9"></path></svg><span>Mention</span>';
-        mention.addEventListener('click', function() {
-            if (_channelsInsertMemberMention(member)) closeDetail();
-        });
-        actions.appendChild(mention);
-        if (details.lxmfAddress && typeof openConversationWith === 'function') {
-            var message = document.createElement('button');
-            message.type = 'button';
-            message.className = 'nr-btn entity-action-btn';
-            message.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg><span>Message</span>';
-            message.addEventListener('click', function() {
-                closeDetail();
-                openConversationWith(details.lxmfAddress);
-            });
-            actions.appendChild(message);
-        }
-        var report = document.createElement('button');
-        report.type = 'button';
-        report.className = 'nr-btn entity-action-btn';
-        report.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4"/><path d="M5 4h11l-1 4 1 4H5"/></svg><span>Report</span>';
-        report.addEventListener('click', function() {
-            closeDetail();
-            setTimeout(function() {
-                _channelsOpenReportSheet({
-                    nickname: channelName,
-                    identityHash: details.identityHash,
-                    lxmfAddress: details.lxmfAddress,
-                    room: room.name
-                });
-            }, 220);
-        });
-        actions.appendChild(report);
-        if (details.lxmfAddress) {
-            var block = document.createElement('button');
-            block.type = 'button';
-            block.className = 'danger-btn entity-action-btn';
-            block.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg><span>Block</span>';
-            block.addEventListener('click', function() {
-                rsConfirmWithCheckbox({
-                    message: 'Block "' + channelName + '"? Their channel messages and member entry will be hidden.',
-                    danger: true,
-                    confirmText: 'Block',
-                    checkboxLabel: 'Also block at the network layer (drop their packets entirely)',
-                    checkboxHelp: 'This affects all identities on this device and may hide more than channel activity.',
-                    defaultChecked: false
-                }).then(function(result) {
-                    if (!result.confirmed) return;
-                    return RS.invokeOrToast('block_contact', {
-                        args: {
-                            hash: details.lxmfAddress,
-                            escalate_to_blackhole: result.checked
-                        }
-                    }, 'Could not block channel member').then(function() {
-                        _channelsBlockedAddresses[details.lxmfAddress.toLowerCase()] = true;
-                        closeDetail();
-                        _channelsRenderAfterSafetyChange();
-                    });
-                }).catch(function() {});
-            });
-            actions.appendChild(block);
-        }
-        (options.actionsContainer || container).appendChild(actions);
+    if (member.is_self) return;
+    var menu = document.createElement('div');
+    menu.className = 'ui-menu ch-member-menu';
+    menu.setAttribute('role', 'menu');
+    function menuItem(icon, label, handler) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ui-menu-item ui-menu-item--danger';
+        button.setAttribute('role', 'menuitem');
+        _channelsAppendIcon(button, icon);
+        var text = document.createElement('span');
+        text.className = 'lbl';
+        text.textContent = label;
+        button.appendChild(text);
+        button.addEventListener('click', handler);
+        menu.appendChild(button);
     }
-    return { hasActions: hasActions };
+    if (details.lxmfAddress) {
+        menuItem('ban', 'Block ' + channelName, function() {
+            rsConfirmWithCheckbox({
+                hideCheckbox: RS.isWeb && RS.isWeb(),
+                title: 'Block ' + channelName + '?',
+                message: 'Their channel messages and their entry in People here are hidden.',
+                danger: true,
+                confirmText: 'Block',
+                checkboxLabel: 'Also block at the network layer (drop their packets entirely)',
+                checkboxHelp: 'This affects all identities on this device and may hide more than channel activity.',
+                defaultChecked: false
+            }).then(function(result) {
+                if (!result.confirmed) return;
+                return RS.invokeOrToast('block_contact', {
+                    args: {
+                        hash: details.lxmfAddress,
+                        escalate_to_blackhole: result.checked
+                    }
+                }, 'Could not block channel member').then(function() {
+                    _channelsBlockedAddresses[details.lxmfAddress.toLowerCase()] = true;
+                    channelsCloseMemberPane();
+                    _channelsRenderAfterSafetyChange();
+                });
+            }).catch(function() {});
+        });
+    }
+    menuItem('flag', 'Report ' + channelName, function() {
+        channelsCloseMemberPane();
+        setTimeout(function() {
+            _channelsOpenReportSheet({
+                nickname: channelName,
+                identityHash: details.identityHash,
+                lxmfAddress: details.lxmfAddress,
+                room: room.name
+            });
+        }, 220);
+    });
+    container.appendChild(menu);
 }
 
 function _channelsFocusMemberRow(memberKey) {
     if (!memberKey) return;
     requestAnimationFrame(function() {
-        var rows = document.querySelectorAll('.channel-member-row');
+        var rows = document.querySelectorAll('.ch-member-row');
         for (var i = 0; i < rows.length; i++) {
             if (rows[i].dataset.memberKey === memberKey) {
                 rows[i].focus();
                 break;
             }
         }
-    });
-}
-
-function _channelsOpenMemberDetailSheet(room, member, memberKey) {
-    if (typeof _rsBuildSheet !== 'function') return;
-    if (_channelsMemberDetailDismiss) _channelsMemberDetailDismiss();
-    _channelsMemberReturnFocusKey = memberKey;
-    var built = _rsBuildSheet({ title: 'Member details' }, function() {
-        if (_channelsMemberDetailDismiss === built.dismiss) {
-            _channelsMemberDetailDismiss = null;
-        }
-        _channelsFocusMemberRow(memberKey);
-    });
-    built.sheet.classList.add('channel-member-profile-sheet');
-    built.sheet.setAttribute('aria-label', 'Member details for ' + _channelsMemberName(member));
-    built.body.classList.add('channel-member-profile-body');
-    var result = _channelsAppendMemberDetail(room, member, built.body, {
-        avatarSize: 64,
-        actionsContainer: built.footer,
-        close: built.dismiss
-    });
-    built.footer.hidden = !result.hasActions;
-    _channelsMemberDetailDismiss = built.dismiss;
-    _channelsPresentSheet(built);
-}
-
-function _channelsRenderMemberDetail(room, member, list, info) {
-    var pane = _channelsEl('channel-members-pane');
-    var back = _channelsEl('channel-members-back');
-    if (pane) pane.classList.add('showing-detail');
-    if (back) back.hidden = false;
-    if (info) {
-        info.hidden = true;
-        info.classList.remove('open');
-        info.setAttribute('aria-expanded', 'false');
-    }
-    list.classList.add('showing-detail');
-    _channelsAppendMemberDetail(room, member, list, {
-        close: channelsCloseMemberPane
     });
 }
 
@@ -3706,51 +4151,21 @@ function _channelsShowMemberList() {
     _channelsFocusMemberRow(focusKey);
 }
 
-function _channelsBuildMemberRow(room, member) {
+function _channelsBuildMemberRow(room, member, here) {
     var memberKey = _channelsMemberKey(member);
     var nameText = _channelsMemberListName(member);
-    var row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'channel-member-row';
-    if (member._continuity) row.classList.add('reconfirming');
-    else if (member._seen) row.classList.add('seen');
+    var row = _channelsBuildRow({
+        lead: _channelsMemberAvatar(member, 32, _channelsMemberPresence(member, here)),
+        title: nameText,
+        tag_text: member.is_self ? 'You' : '',
+        sub: here ? '' : 'Seen ' + RS.kit.time.sentence(member.last_seen_at_ms),
+        one: here,
+        className: 'ch-member-row'
+    });
     row.dataset.memberKey = memberKey;
-    var stateLabel = member._continuity
-        ? ', recently visible'
-        : (member._seen ? ', seen here before' : '');
-    row.setAttribute('aria-label', 'View details for ' + nameText + stateLabel);
-    var avatar = document.createElement('span');
-    avatar.className = 'channel-member-avatar';
-    _channelsPopulateIdentityAvatar(
-        avatar,
-        _channelsIdentityAvatarSeed(member.identity_hash, member.lxmf_hash, !!member.is_self),
-        40,
-        nameText
-    );
-    var copy = document.createElement('span');
-    copy.className = 'channel-member-copy';
-    var name = document.createElement('span');
-    name.className = 'channel-member-name';
-    name.textContent = nameText;
-    copy.appendChild(name);
-    if (member.is_self) {
-        var you = document.createElement('span');
-        you.className = 'channel-member-you';
-        you.textContent = 'You';
-        copy.appendChild(you);
-    }
-    var disclosure = document.createElement('span');
-    disclosure.className = 'channel-member-disclosure';
-    disclosure.setAttribute('aria-hidden', 'true');
-    disclosure.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>';
-    row.appendChild(avatar);
-    row.appendChild(copy);
-    row.appendChild(disclosure);
+    row.setAttribute('aria-label', 'View details for ' + nameText +
+        (here ? '' : ', seen here before'));
     row.addEventListener('click', function() {
-        if (_channelsCompact()) {
-            _channelsOpenMemberDetailSheet(room, member, memberKey);
-            return;
-        }
         _channelsSelectedMemberKey = memberKey;
         _channelsMemberReturnFocusKey = memberKey;
         _channelsRenderMembers(room);
@@ -3769,73 +4184,56 @@ function _channelsBuildMemberRow(room, member) {
     return row;
 }
 
-function _channelsAppendMemberGroup(list, label, members, room) {
-    if (!members.length) return;
-    var heading = document.createElement('div');
-    heading.className = 'channel-member-group-label';
-    heading.textContent = label;
-    list.appendChild(heading);
-    members.forEach(function(member) {
-        list.appendChild(_channelsBuildMemberRow(room, member));
-    });
-}
-
 function _channelsRenderMembers(room) {
     var list = _channelsEl('channel-members-list');
     var info = _channelsEl('channel-members-info');
     var pane = _channelsEl('channel-members-pane');
     var back = _channelsEl('channel-members-back');
+    var count = _channelsEl('channel-members-count');
     if (!list) return;
     list.textContent = '';
-    list.classList.remove('showing-detail');
-    if (pane) pane.classList.remove('showing-detail');
-    if (back) back.hidden = true;
-    if (info) {
-        info.hidden = true;
-        info.classList.remove('open');
-        info.setAttribute('aria-expanded', 'false');
-    }
-    var model = _channelsMemberRosterModel(room);
-    var members = model.visible.concat(model.continuity, model.seen);
+    var groups = _channelsMemberGroups(room);
     var selectedMember = _channelsSelectedMemberKey
-        ? _channelsMemberByKey(members, _channelsSelectedMemberKey)
+        ? _channelsMemberByKey(groups.here.concat(groups.seen), _channelsSelectedMemberKey)
         : null;
     if (_channelsSelectedMemberKey && !selectedMember) {
         _channelsSelectedMemberKey = null;
         _channelsMemberReturnFocusKey = null;
     }
-    if (room && selectedMember) {
-        _channelsRenderMemberDetail(room, selectedMember, list, info);
+    var detail = !!(room && selectedMember);
+    if (pane) pane.classList.toggle('showing-detail', detail);
+    if (back) back.hidden = !detail;
+    if (info) info.hidden = detail || !room;
+    if (count) count.hidden = detail;
+    _channelsSetText('channel-members-heading', detail ? 'Person' : 'People here');
+    if (detail) {
+        _channelsAppendMemberDetail(room, selectedMember, list);
         return;
     }
 
-    _channelsSetText('channel-members-label', 'People here');
-    _channelsSetText('channel-members-count', model.visible.length + ' visible');
+    _channelsSetText('channel-members-count',
+        groups.here.length + ' here now \u00b7 ' + groups.seen.length + ' seen in the last day');
     if (room && room.phase !== 'joined') {
-        var waiting = document.createElement('div');
-        waiting.className = 'channel-members-empty';
-        waiting.textContent = 'Waiting for channel membership.';
-        list.appendChild(waiting);
+        list.appendChild(_channelsListNote('Waiting for channel membership.'));
         return;
     }
-    if (info) info.hidden = !room;
-    if (!members.length) {
-        var empty = document.createElement('div');
-        empty.className = 'channel-members-empty';
-        empty.textContent = room ? 'No member details have been supplied by this hub yet.' : 'Join a channel to see the people the hub reports.';
-        list.appendChild(empty);
+    if (!groups.here.length && !groups.seen.length) {
+        list.appendChild(_channelsListNote(room
+            ? 'No member details have been supplied by this hub yet.'
+            : 'Join a channel to see the people the hub reports.'));
         return;
     }
-    model.visible.forEach(function(member) {
-        list.appendChild(_channelsBuildMemberRow(room, member));
-    });
-    _channelsAppendMemberGroup(list, 'Recently visible', model.continuity, room);
-    _channelsAppendMemberGroup(list, 'Seen here', model.seen, room);
-    if (model.omitted > 0) {
-        var omitted = document.createElement('div');
-        omitted.className = 'channel-member-history-omitted';
-        omitted.textContent = '+' + model.omitted + ' more in local history';
-        list.appendChild(omitted);
+    if (groups.here.length) {
+        var here = _channelsListGroup(list, 'Here now \u00b7 ' + groups.here.length);
+        groups.here.forEach(function(member) {
+            here.appendChild(_channelsBuildMemberRow(room, member, true));
+        });
+    }
+    if (groups.seen.length) {
+        var seen = _channelsListGroup(list, 'Seen here \u00b7 ' + groups.seen.length);
+        groups.seen.forEach(function(member) {
+            seen.appendChild(_channelsBuildMemberRow(room, member, false));
+        });
     }
 }
 
@@ -3846,20 +4244,35 @@ function _channelsRefreshMemberNamesFromPeers() {
 }
 
 function _channelsUpdateComposer() {
+    var root = _channelsEl('channel-composer');
     var input = _channelsEl('channel-message-input');
     var count = _channelsEl('channel-char-count');
     var send = _channelsEl('channel-send-btn');
-    if (!input || !count || !send) return;
+    if (!root || !input || !send) return;
     var limit = _channelsMessageLimit();
-    var used = _channelsUtf8Length(_channelsMessageBody(input.value));
-    count.textContent = used >= Math.floor(limit * 0.75) ? used + '/' + limit : '';
-    count.hidden = !count.textContent;
-    count.classList.toggle('near-limit', used >= Math.floor(limit * 0.75) && used <= limit);
-    count.classList.toggle('over-limit', used > limit);
+    var used = _channelsUtf8Length(_channelsMessageBody(_channelsComposedText(input.value)));
+    if (count) {
+        count.textContent = used >= Math.floor(limit * 0.75) ? used + '/' + limit : '';
+        count.hidden = !count.textContent;
+        count.classList.toggle('is-over', used > limit);
+    }
     var room = channelsActiveRoom ? _channelsRoomByName(channelsActiveRoom) : null;
-    send.disabled = _channelsSendPending || !room || room.phase !== 'joined' || channelsSnapshot.phase !== 'active' || !input.value.trim() || used > limit;
-    input.placeholder = channelsSnapshot.phase === 'stale' ? 'Connection recovering\u2026' : 'Message...';
-    input.disabled = !room || room.phase !== 'joined' || channelsSnapshot.phase !== 'active';
+    var roomName = room ? _channelsRoomDisplayName(room.name) : '';
+    input.placeholder = 'Message ' + roomName;
+    input.setAttribute('aria-label', 'Message ' + roomName);
+    // While the hub link is not live the composer waits; a draft stays put.
+    var waiting = !room || room.phase !== 'joined' || channelsSnapshot.phase !== 'active';
+    var phase = channelsSnapshot.phase;
+    if (RS.composer && typeof RS.composer.setDisabled === 'function') {
+        RS.composer.setDisabled(root, waiting, {
+            reason: room && room.phase === 'joined' ? 'Waiting for the hub' : '',
+            busy: phase === 'stale' || phase === 'reconnecting' || _channelsIsConnecting(),
+            voice: false
+        });
+    } else {
+        input.disabled = waiting;
+    }
+    send.disabled = waiting || _channelsSendPending || !input.value.trim() || used > limit;
 }
 
 function channelsSelectRoom(roomName) {
@@ -3905,17 +4318,19 @@ function channelsSelectHistoryRoom(hubDestinationHash, roomName) {
     setTimeout(function() { channelsPrepareVisibleRead(); }, 0);
 }
 
-function channelsOpenNotificationRoute(hubDestinationHash, roomName) {
+function channelsOpenNotificationRoute(hubDestinationHash, roomName, isCurrent) {
+    isCurrent = typeof isCurrent === 'function' ? isCurrent : function() { return true; };
     var hub = String(hubDestinationHash || '').trim().toLowerCase();
     var room = String(roomName || '').trim().toLowerCase();
     if (!/^[0-9a-f]{32}$/.test(hub) || !room ||
             _channelsUtf8Length(room) > 256 ||
-            /[\u0000-\u001f\u007f]/.test(room)) return Promise.resolve(false);
+            /[\u0000-\u001f\u007f]/.test(room) || !isCurrent()) return Promise.resolve(false);
     if (typeof switchView === 'function') switchView('channels');
     var load = typeof channelsLoad === 'function'
         ? channelsLoad(true)
         : Promise.resolve(channelsSnapshot);
     return Promise.resolve(load).then(function() {
+        if (!isCurrent()) return false;
         var activeHub = channelsSnapshot.hub &&
             String(channelsSnapshot.hub.destination_hash || '').toLowerCase();
         if (activeHub === hub && _channelsRoomByName(room)) {
@@ -3938,16 +4353,27 @@ function _onChannelDetailExit() {
 }
 
 function channelsCloseMemberPane() {
-    if (_channelsMemberDetailDismiss) {
-        var dismissDetail = _channelsMemberDetailDismiss;
-        _channelsMemberDetailDismiss = null;
-        dismissDetail();
-    }
     _channelsSelectedMemberKey = null;
     _channelsMemberReturnFocusKey = null;
     _channelsRenderMembers(channelsActiveRoom ? _channelsRoomByName(channelsActiveRoom) : null);
     var layout = _channelsEl('channels-layout');
+    var pane = _channelsEl('channel-members-pane');
+    var hadFocus = !!pane && pane.contains(document.activeElement);
     if (layout) layout.classList.remove('members-open');
+    _channelsSyncMembersToggle();
+    var toggle = _channelsEl('channel-members-toggle');
+    if (hadFocus && toggle && !toggle.hidden && toggle.focus) toggle.focus();
+}
+
+// The people button shows only for a live room, and hides while its panel is open.
+function _channelsSyncMembersToggle() {
+    var layout = _channelsEl('channels-layout');
+    var toggle = _channelsEl('channel-members-toggle');
+    if (!toggle) return;
+    var open = !!layout && layout.classList.contains('members-open');
+    var live = !!layout && layout.classList.contains('room-live');
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.hidden = open || !live;
 }
 
 function channelsHandleMemberPaneBack() {
@@ -3977,59 +4403,67 @@ function channelsOpenChannelShare(hubDestinationHash, roomName) {
             room: roomName || null
         }
     }).then(function(target) {
+        var hubName = _channelsTimelineHubName(_channelsHubByDestination(
+            target.hub_destination_hash
+        ));
         var built = _rsBuildSheet({
-            title: target.room ? 'Share channel' : 'Share hub'
+            title: target.room ? 'Share channel' : 'Share hub',
+            size: 'md'
         }, function() {});
         built.sheet.classList.add('channel-share-sheet');
-        var copy = document.createElement('p');
-        copy.className = 'channel-sheet-copy';
-        copy.textContent = target.room
-            ? 'Invite someone to ' + _channelsRoomDisplayName(target.room) + '.'
-            : 'Invite someone to connect to this hub.';
-        built.body.appendChild(copy);
+        var lead = document.createElement('p');
+        lead.appendChild(document.createTextNode('Invite someone to '));
+        var subject = document.createElement('b');
+        subject.textContent = target.room ? _channelsRoomDisplayName(target.room) : hubName;
+        lead.appendChild(subject);
+        lead.appendChild(document.createTextNode(target.room
+            ? ' on ' + hubName + '. They scan the code or open the link in Ratspeak.'
+            : '. They scan the code or open the link in Ratspeak.'));
+        built.body.appendChild(lead);
 
-        var details = document.createElement('div');
-        details.className = 'channel-room-details channel-share-details';
-        details.appendChild(_channelsRoomDetail(
-            'Hub',
-            _channelsTimelineHubName(_channelsHubByDestination(
-                target.hub_destination_hash
-            ))
-        ));
-        details.appendChild(_channelsRoomDetail(
-            'Destination',
-            _channelsShortHash(target.hub_destination_hash)
-        ));
-        if (target.room) {
-            details.appendChild(_channelsRoomDetail('Channel', target.room));
-        }
-        built.body.appendChild(details);
-
-        var canvasShell = document.createElement('div');
-        canvasShell.className = 'channel-share-qr-shell';
+        var row = document.createElement('div');
+        row.className = 'ch-share-row';
+        var frame = document.createElement('div');
+        frame.className = 'ch-qr';
         var canvas = document.createElement('canvas');
-        canvas.className = 'channel-share-qr';
-        canvas.setAttribute('aria-label', 'Ratspeak channel share QR');
-        canvasShell.appendChild(canvas);
-        built.body.appendChild(canvasShell);
+        canvas.setAttribute('role', 'img');
+        canvas.setAttribute('aria-label', target.room ? 'Channel QR code' : 'Hub QR code');
+        frame.appendChild(canvas);
+        row.appendChild(frame);
         var qrReady = !!(RS.qr && typeof RS.qr.renderCanvas === 'function');
         if (qrReady) {
             try {
                 RS.qr.renderCanvas(canvas, target.payload);
             } catch (_) {
                 qrReady = false;
-                canvasShell.hidden = true;
             }
-        } else {
-            canvasShell.hidden = true;
         }
+        frame.hidden = !qrReady;
+
+        var details = document.createElement('dl');
+        details.className = 'ui-dl';
+        function fact(label, value, html) {
+            var term = document.createElement('dt');
+            term.textContent = label;
+            var detail = document.createElement('dd');
+            if (html) detail.innerHTML = html;
+            else detail.textContent = value;
+            details.appendChild(term);
+            details.appendChild(detail);
+        }
+        fact('Hub', hubName);
+        fact('Address', '', RS.kit.hash.copy(target.hub_destination_hash, { form: 'full', noun: 'Hub address' }));
+        if (target.room) fact('Channel', _channelsRoomDisplayName(target.room));
+        row.appendChild(details);
+        built.body.appendChild(row);
 
         var actions = document.createElement('div');
-        actions.className = 'channel-share-actions';
+        actions.className = 'ch-share-actions';
         var copyLink = document.createElement('button');
         copyLink.type = 'button';
-        copyLink.className = 'nr-btn nr-btn-secondary';
-        copyLink.textContent = 'Copy link';
+        copyLink.className = 'ui-btn';
+        _channelsAppendIcon(copyLink, 'copy');
+        copyLink.appendChild(document.createTextNode('Copy link'));
         copyLink.addEventListener('click', function() {
             RS.copyText(target.payload).then(function(ok) {
                 if (typeof showToast === 'function') {
@@ -4044,8 +4478,9 @@ function channelsOpenChannelShare(hubDestinationHash, roomName) {
         actions.appendChild(copyLink);
         var shareQr = document.createElement('button');
         shareQr.type = 'button';
-        shareQr.className = 'nr-btn nr-btn-secondary';
-        shareQr.textContent = 'Share QR';
+        shareQr.className = 'ui-btn';
+        _channelsAppendIcon(shareQr, 'qr');
+        shareQr.appendChild(document.createTextNode('Share QR code'));
         shareQr.hidden = !qrReady || !RS.qr || typeof RS.qr.shareCanvas !== 'function';
         shareQr.addEventListener('click', function() {
             shareQr.disabled = true;
@@ -4053,15 +4488,7 @@ function channelsOpenChannelShare(hubDestinationHash, roomName) {
                 canvas,
                 _channelsSafeShareFileName(target.room),
                 'Ratspeak Channel'
-            ).then(function(method) {
-                if (typeof showToast === 'function') {
-                    showToast(
-                        method === 'share' ? 'QR code shared' : 'QR image saved',
-                        'toast-success',
-                        2400
-                    );
-                }
-            }).catch(function(error) {
+            ).then(RS.qr.announceSave).catch(function(error) {
                 if (typeof showToast === 'function') {
                     showToast(
                         (error && error.message) || 'Could not share channel QR',
@@ -4076,14 +4503,9 @@ function channelsOpenChannelShare(hubDestinationHash, roomName) {
         actions.appendChild(shareQr);
         built.body.appendChild(actions);
 
-        var note = document.createElement('div');
-        note.className = 'channel-sheet-trust-note';
-        note.textContent = 'The link contains no channel key and never joins automatically.';
-        built.body.appendChild(note);
-
         var done = document.createElement('button');
         done.type = 'button';
-        done.className = 'nr-btn nr-btn-primary';
+        done.className = 'ui-btn ui-btn--primary';
         done.textContent = 'Done';
         done.addEventListener('click', built.dismiss);
         built.footer.appendChild(done);
@@ -4125,7 +4547,10 @@ function _channelsPresentSharedTarget(target) {
 
     var details = document.createElement('div');
     details.className = 'channel-room-details channel-share-details';
-    details.appendChild(_channelsRoomDetail('Hub destination', destination));
+    var destinationRow = _channelsRoomDetail('Hub destination', destination);
+    destinationRow.querySelector('strong').innerHTML =
+        RS.kit.hash.copy(destination, { form: 'full', noun: 'Hub address' });
+    details.appendChild(destinationRow);
     if (target.room) details.appendChild(_channelsRoomDetail('Channel', target.room));
     var availability;
     if (sameHub) {
@@ -4135,6 +4560,9 @@ function _channelsPresentSharedTarget(target) {
             ? 'Heard directly'
             : 'Heard at ' + discovered.hops +
                 (discovered.hops === 1 ? ' hop' : ' hops');
+    } else if (discovered) {
+        // Known from an earlier session; no announce heard since says how far.
+        availability = 'Heard earlier; distance not known yet';
     } else if (saved) {
         availability = 'Saved on this device; not currently connected';
     } else {
@@ -4150,14 +4578,14 @@ function _channelsPresentSharedTarget(target) {
 
     var cancel = document.createElement('button');
     cancel.type = 'button';
-    cancel.className = 'nr-btn nr-btn-secondary';
+    cancel.className = 'ui-btn ui-btn--quiet ui-desk-only';
     cancel.textContent = 'Cancel';
     cancel.addEventListener('click', built.dismiss);
     built.footer.appendChild(cancel);
 
     var review = document.createElement('button');
     review.type = 'button';
-    review.className = 'nr-btn nr-btn-primary';
+    review.className = 'ui-btn ui-btn--primary';
     if (joinedRoom && joinedRoom.phase === 'joined') {
         review.textContent = 'Open channel';
     } else if (sameHub && target.room) {
@@ -4175,7 +4603,7 @@ function _channelsPresentSharedTarget(target) {
             } else if (sameHub && target.room) {
                 channelsOpenJoinSheet(target.room);
             } else if (sameHub) {
-                channelsOpenHubOptions();
+                channelsOpenHubDetails();
             } else {
                 channelsOpenConnectSheet({
                     destination_hash: destination,
@@ -4223,6 +4651,7 @@ function channelsScanSharedChannel() {
         checkingText: 'Checking link\u2026',
         previewCommand: 'api_preview_channel_share',
         invalidText: 'That QR is not a valid Ratspeak link.',
+        invalidPasteText: 'That is not a valid Ratspeak link.',
         invalidImageText: 'That image does not contain a valid Ratspeak QR.',
         emptyImageText: 'No Ratspeak QR found in that image.',
         onPreview: function(_body, _payload, target, closeAll) {
@@ -4262,7 +4691,7 @@ function channelsOpenSharedChannel(payload) {
     built.body.appendChild(copy);
 
     var input = document.createElement('textarea');
-    input.className = 'nr-input-sm channel-share-input mono';
+    input.className = 'ui-input ui-input--mono channel-share-input';
     input.rows = 4;
     input.maxLength = 230;
     input.placeholder = 'ratspeak://channel?v=1&hub=\u2026';
@@ -4278,7 +4707,7 @@ function channelsOpenSharedChannel(payload) {
     var scan = _channelsBuildLinkMethod(
         'Scan QR',
         'Use the camera or choose an image',
-        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V4h3M17 4h3v3M20 17v3h-3M7 20H4v-3"/><rect x="8" y="8" width="3" height="3"/><rect x="14" y="8" width="2" height="2"/><rect x="8" y="14" width="2" height="2"/><path d="M14 14h2v2h2v2h-4z"/></svg>'
+        _channelsActionIcon('scan')
     );
     scan.hidden = !RS.qr || typeof RS.qr.openScanner !== 'function';
     scan.addEventListener('click', function() {
@@ -4347,12 +4776,12 @@ function channelsOpenSharedChannel(payload) {
 
     var cancel = document.createElement('button');
     cancel.type = 'button';
-    cancel.className = 'nr-btn nr-btn-secondary';
+    cancel.className = 'ui-btn ui-btn--quiet ui-desk-only';
     cancel.textContent = 'Cancel';
     cancel.addEventListener('click', built.dismiss);
     var open = document.createElement('button');
     open.type = 'button';
-    open.className = 'nr-btn nr-btn-primary';
+    open.className = 'ui-btn ui-btn--primary';
     open.textContent = 'Review';
     open.addEventListener('click', preview);
     built.footer.appendChild(cancel);
@@ -4362,218 +4791,20 @@ function channelsOpenSharedChannel(payload) {
 }
 window.channelsOpenSharedChannel = channelsOpenSharedChannel;
 
-function _channelsHubCurrentStatus() {
-    switch (channelsSnapshot.phase) {
-        case 'active': return { label: 'Live now', tone: 'joined' };
-        case 'stale': return { label: 'Recovering', tone: 'recovering' };
-        case 'reconnecting': return { label: 'Reconnecting', tone: 'recovering' };
-        case 'error': return { label: 'Needs attention', tone: 'error' };
-        default: return { label: _channelsPhaseLabel(channelsSnapshot.phase), tone: '' };
-    }
-}
-
-function channelsOpenHubSwitcher() {
-    if (typeof _rsBuildSheet !== 'function') return;
-    if (typeof _channelsHubSwitcherDismiss === 'function') {
-        _channelsHubSwitcherDismiss();
-    }
-    var openedEpoch = _channelsHistoryEpoch;
-    var openedGeneration = Number(channelsSnapshot.generation) || 0;
-    var built = _rsBuildSheet({
-        title: _channelsIsConnected() || _channelsIsConnecting()
-            ? 'Switch hub'
-            : 'Choose a hub'
-    }, function() {
-        if (_channelsHubSwitcherDismiss === built.dismiss) {
-            _channelsHubSwitcherDismiss = null;
-        }
-    });
-    _channelsHubSwitcherDismiss = built.dismiss;
-    built.sheet.classList.add('channel-hub-switcher-sheet');
-
-    var list = document.createElement('div');
-    list.className = 'channel-hub-switcher-list';
-    list.setAttribute('aria-live', 'polite');
-    built.body.appendChild(list);
-    var refreshInFlight = false;
-
-    function contextIsCurrent() {
-        return openedEpoch === _channelsHistoryEpoch &&
-            openedGeneration === (Number(channelsSnapshot.generation) || 0);
-    }
-
-    function retireStaleSwitcher() {
-        built.dismiss();
-        if (typeof showToast === 'function') {
-            showToast('Channels changed. Choose a hub again.', 'toast-warning', 2800);
-        }
-    }
-
-    function chooseHub(hub, current) {
-        if (!contextIsCurrent()) {
-            retireStaleSwitcher();
-            return;
-        }
-        built.dismiss();
-        setTimeout(function() {
-            if (!contextIsCurrent()) {
-                retireStaleSwitcher();
-                return;
-            }
-            if (current && channelsSnapshot.hub) channelsOpenHubOptions();
-            else channelsOpenConnectSheet(Object.assign({}, hub, {
-                return_to_switcher: true
-            }));
-        }, 220);
-    }
-
-    function appendHubSection(label, hubs, options) {
-        options = options || {};
-        if (!hubs.length && !options.always) return;
-        var section = _channelsListSection(label, {
-            className: 'channel-hub-switcher-section',
-            actionText: options.actionText,
-            actionDisabled: options.actionDisabled,
-            action: options.action
-        });
-        if (options.refreshAction) {
-            var sectionAction = section.querySelector('.channels-list-section-action');
-            if (sectionAction) sectionAction.dataset.channelHubRefresh = 'true';
-        }
-        list.appendChild(section);
-        hubs.forEach(function(hub) {
-            list.appendChild(_channelsBuildHubRow(hub, {
-                current: !!options.current,
-                disabled: !!options.disabled,
-                status: options.status || '',
-                statusTone: options.statusTone || '',
-                onSelect: function(selected) {
-                    chooseHub(selected, !!options.current);
-                }
-            }));
-        });
-    }
-
-    function refreshNearby() {
-        if (refreshInFlight) return;
-        if (!contextIsCurrent()) {
-            retireStaleSwitcher();
-            return;
-        }
-        refreshInFlight = true;
-        list.setAttribute('aria-busy', 'true');
-        var refreshButton = list.querySelector('[data-channel-hub-refresh]');
-        if (refreshButton) {
-            refreshButton.disabled = true;
-            refreshButton.textContent = 'Checking\u2026';
-        }
-        channelsRefreshAvailableHubs().then(function() {
-            refreshInFlight = false;
-            list.removeAttribute('aria-busy');
-            if (built.sheet.isConnected && contextIsCurrent()) {
-                renderList();
-                var nextRefresh = list.querySelector('[data-channel-hub-refresh]');
-                if (nextRefresh && RS.ui && typeof RS.ui.focusAfterUpdate === 'function') {
-                    RS.ui.focusAfterUpdate(nextRefresh);
-                }
-            } else if (built.sheet.isConnected) {
-                retireStaleSwitcher();
-            }
-        }, function() {
-            refreshInFlight = false;
-            list.removeAttribute('aria-busy');
-            if (built.sheet.isConnected && contextIsCurrent()) {
-                renderList();
-                var nextRefresh = list.querySelector('[data-channel-hub-refresh]');
-                if (nextRefresh && RS.ui && typeof RS.ui.focusAfterUpdate === 'function') {
-                    RS.ui.focusAfterUpdate(nextRefresh);
-                }
-            } else if (built.sheet.isConnected) {
-                retireStaleSwitcher();
-            }
-        });
-    }
-
-    function renderList() {
-        list.textContent = '';
-        var model = _channelsHubSwitcherModel();
-        var blocked = _channelsConnectCommandBlocked();
-        if (model.current) {
-            var currentStatus = _channelsHubCurrentStatus();
-            appendHubSection('Current', [model.current], {
-                current: true,
-                status: currentStatus.label,
-                statusTone: currentStatus.tone
-            });
-        }
-        appendHubSection('Nearby', model.nearby, {
-            always: true,
-            actionText: refreshInFlight ? 'Checking\u2026' : 'Refresh',
-            actionDisabled: refreshInFlight,
-            action: refreshNearby,
-            refreshAction: true,
-            disabled: blocked
-        });
-        if (!model.nearby.length) {
-            list.appendChild(_channelsDirectoryStatus(
-                refreshInFlight ? 'Checking recent hub announcements\u2026' : 'No other hubs heard recently',
-                'Saved hubs remain available below'
-            ));
-        }
-        appendHubSection('Saved', model.saved, {
-            disabled: blocked
-        });
-        if (!model.current && !model.nearby.length && !model.saved.length) {
-            list.appendChild(_channelsDirectoryStatus(
-                'No channel hubs yet',
-                'Enter a trusted hub address to begin'
-            ));
-        }
-        if (blocked && (model.nearby.length || model.saved.length)) {
-            list.appendChild(_channelsDirectoryStatus(
-                'Connection in progress',
-                'Open the current selection to cancel before choosing another hub',
-                'warning'
-            ));
-        }
-    }
-
-    var note = document.createElement('p');
-    note.className = 'channel-hub-switcher-note';
-    note.textContent = 'One hub can be live at a time. Switching ends live channel sessions; history stays on this device.';
-    built.body.appendChild(note);
-
-    var add = document.createElement('button');
-    add.type = 'button';
-    add.className = 'nr-btn nr-btn-primary';
-    add.textContent = 'Enter address';
-    add.addEventListener('click', function() {
-        built.dismiss();
-        setTimeout(function() {
-            channelsOpenConnectSheet({ return_to_switcher: true });
-        }, 220);
-    });
-    var done = document.createElement('button');
-    done.type = 'button';
-    done.className = 'nr-btn nr-btn-secondary';
-    done.textContent = 'Close';
-    done.addEventListener('click', built.dismiss);
-    built.footer.appendChild(done);
-    built.footer.appendChild(add);
-
-    renderList();
-    _channelsPresentSheet(built, modelCurrentFocus());
-
-    function modelCurrentFocus() {
-        return list.querySelector('.channel-hub-row.current') ||
-            list.querySelector('.channel-hub-row:not(:disabled)') ||
-            add;
-    }
-}
-
 function channelsOpenConnectSheet(prefill) {
     if (typeof _rsBuildSheet !== 'function') return;
     prefill = prefill || {};
+    if (!String(prefill.destination_hash || '').trim()) {
+        channelsOpenAddressSheet(prefill);
+        return;
+    }
+    // A review for a hub that cannot be reached is a dead end.
+    var requestedMode = _channelsHubConnectMode(prefill.destination_hash).kind;
+    if ((requestedMode === 'connect' || requestedMode === 'switch') &&
+            _channelsHubNeedsNetwork(prefill.destination_hash)) {
+        _channelsShowNetworkFirst();
+        return;
+    }
     if (!prefill.public_consent_checked) {
         _channelsEnsurePublicConsent().then(function(accepted) {
             if (!accepted) return;
@@ -4589,22 +4820,22 @@ function channelsOpenConnectSheet(prefill) {
     }
     var selectedHash = String(prefill.destination_hash || '').trim().toLowerCase();
     var selectedLabel = prefill.label || prefill.announced_name || '';
-    var sharedDestination = prefill.shared_room ? selectedHash : '';
     var sharedRoom = prefill.shared_room || '';
-    var manualEntry = !selectedHash;
-    var initialMode = selectedHash ? _channelsHubConnectMode(selectedHash) : null;
-    if (initialMode && initialMode.kind === 'current' && !sharedRoom) {
-        channelsOpenHubOptions();
+    var initialMode = _channelsHubConnectMode(selectedHash);
+    if (initialMode.kind === 'current' && !sharedRoom) {
+        channelsOpenHubDetails();
         return;
     }
 
+    var openedEpoch = _channelsHistoryEpoch;
     var selectedHub = selectedHash ? _channelsHubByDestination(selectedHash) : null;
     var defaultNick = prefill.nickname ||
         (_channelsSavedHub(selectedHash) || {}).nickname ||
         channelsSnapshot.nickname || _channelsDefaultNickname();
-    var built = _rsBuildSheet({ title: manualEntry ? 'Connect to a hub' : 'Review hub' }, function() {});
+    var built = _rsBuildSheet({ title: 'Review hub' }, function() {});
     built.sheet.classList.add('channel-connect-sheet');
-    var titleElement = built.sheet.querySelector('.bottom-sheet-title');
+    var titleElement = built.title;
+    var forget = null;
 
     if (sharedRoom) {
         var shareContext = document.createElement('div');
@@ -4618,71 +4849,34 @@ function channelsOpenConnectSheet(prefill) {
         built.body.appendChild(shareContext);
     }
 
-    if (selectedHub) {
-        var summary = document.createElement('div');
-        summary.className = 'channel-connection-summary';
-        summary.appendChild(_channelsBuildHubMark(selectedHub));
-        var summaryCopy = document.createElement('span');
-        summaryCopy.className = 'channel-connection-summary-copy';
-        var summaryTitle = document.createElement('strong');
-        summaryTitle.textContent = selectedLabel || _channelsTimelineHubName(selectedHub);
-        var summaryMeta = document.createElement('span');
-        var summaryParts = [_channelsShortHash(selectedHash)];
-        var distance = _channelsHubDistance(selectedHub);
-        if (distance) summaryParts.push(distance);
-        summaryMeta.textContent = summaryParts.join(' \u00b7 ');
-        summaryCopy.appendChild(summaryTitle);
-        summaryCopy.appendChild(summaryMeta);
-        summary.appendChild(summaryCopy);
-        built.body.appendChild(summary);
+    var summary = document.createElement('div');
+    summary.className = 'channel-connection-summary';
+    summary.appendChild(_channelsBuildHubMark(selectedHub));
+    var summaryCopy = document.createElement('span');
+    summaryCopy.className = 'channel-connection-summary-copy';
+    var summaryTitle = document.createElement('strong');
+    summaryTitle.textContent = selectedLabel || _channelsTimelineHubName(selectedHub);
+    var summaryMeta = document.createElement('span');
+    var summaryParts = [_channelsShortHash(selectedHash)];
+    var distance = _channelsHubDistance(selectedHub);
+    if (distance) summaryParts.push(distance);
+    summaryMeta.textContent = summaryParts.join(' \u00b7 ');
+    summaryCopy.appendChild(summaryTitle);
+    summaryCopy.appendChild(summaryMeta);
+    summary.appendChild(summaryCopy);
+    if (_channelsSavedHub(selectedHash)) {
+        forget = document.createElement('button');
+        forget.type = 'button';
+        forget.className = 'channel-connection-change channel-connection-forget';
+        forget.textContent = 'Forget';
+        forget.setAttribute('aria-label', 'Forget this hub');
+        summary.appendChild(forget);
     }
+    built.body.appendChild(summary);
 
-    var destinationInput = document.createElement('input');
-    destinationInput.type = 'text';
-    destinationInput.className = 'nr-input-sm mono';
-    destinationInput.placeholder = '32-character hub address';
-    destinationInput.autocapitalize = 'none';
-    destinationInput.autocomplete = 'off';
-    destinationInput.spellcheck = false;
-    destinationInput.maxLength = 32;
-    destinationInput.value = selectedHash;
-    var destinationField = _channelsSheetField('Hub address', destinationInput);
-    destinationField.hidden = !manualEntry;
-    built.body.appendChild(destinationField);
-
-    var nicknameInput = document.createElement('input');
-    nicknameInput.type = 'text';
-    nicknameInput.className = 'nr-input-sm';
-    nicknameInput.placeholder = 'Nickname for this session';
-    nicknameInput.maxLength = 32;
-    nicknameInput.value = defaultNick;
-    var nicknameField = _channelsSheetField('Nickname', nicknameInput);
-    nicknameField.hidden = !manualEntry;
-
-    var identityRow = document.createElement('div');
-    identityRow.className = 'channel-connection-identity';
-    identityRow.hidden = manualEntry;
-    var identityCopy = document.createElement('span');
-    var identityLabel = document.createElement('span');
-    identityLabel.textContent = 'Joining as';
-    var identityName = document.createElement('strong');
-    identityName.textContent = defaultNick;
-    identityCopy.appendChild(identityLabel);
-    identityCopy.appendChild(identityName);
-    var changeNickname = document.createElement('button');
-    changeNickname.type = 'button';
-    changeNickname.className = 'channel-connection-change';
-    changeNickname.textContent = 'Change';
-    changeNickname.addEventListener('click', function() {
-        identityRow.hidden = true;
-        nicknameField.hidden = false;
-        nicknameInput.focus();
-        nicknameInput.select();
-    });
-    identityRow.appendChild(identityCopy);
-    identityRow.appendChild(changeNickname);
-    built.body.appendChild(identityRow);
-    built.body.appendChild(nicknameField);
+    var identity = _channelsBuildNicknameChoice(defaultNick);
+    built.body.appendChild(identity.row);
+    built.body.appendChild(identity.field);
 
     var switchImpact = document.createElement('div');
     switchImpact.className = 'channel-hub-switch-impact';
@@ -4696,34 +4890,28 @@ function channelsOpenConnectSheet(prefill) {
 
     var cancel = document.createElement('button');
     cancel.type = 'button';
-    cancel.className = 'nr-btn nr-btn-secondary';
-    cancel.textContent = prefill.return_to_switcher ? 'Back' : 'Cancel';
-    cancel.addEventListener('click', function() {
-        built.dismiss();
-        if (prefill.return_to_switcher) {
-            setTimeout(channelsOpenHubSwitcher, 220);
-        }
-    });
+    cancel.className = 'ui-btn ui-btn--quiet ui-desk-only';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', function() { built.dismiss(); });
     var connect = document.createElement('button');
     connect.type = 'button';
-    connect.className = 'nr-btn nr-btn-primary';
+    connect.className = 'ui-btn ui-btn--primary';
     var connectBusy = false;
-
-    function destinationName(destination) {
-        var hub = _channelsHubByDestination(destination);
-        return selectedLabel || _channelsTimelineHubName(hub);
-    }
+    var forgetBusy = false;
 
     function updateConnectionChoice() {
-        var destination = destinationInput.value.trim().toLowerCase();
-        var mode = _channelsHubConnectMode(destination);
-        var nextName = destination && /^[0-9a-f]{32}$/.test(destination)
-            ? destinationName(destination)
+        var mode = _channelsHubConnectMode(selectedHash);
+        var nextName = /^[0-9a-f]{32}$/.test(selectedHash)
+            ? (selectedLabel || _channelsTimelineHubName(selectedHub))
             : 'this hub';
         switchImpact.hidden = true;
 
         if (mode.kind === 'switch') {
             if (titleElement) titleElement.textContent = 'Switch to ' + nextName + '?';
+            switchImpact.hidden = false;
+            switchImpact.textContent = 'Only one hub can be connected at a time. You will leave ' +
+                _channelsTimelineHubName(_channelsHubByDestination(mode.current_destination)) +
+                '. History stays on this device.';
             connect.textContent = connectBusy
                 ? 'Switching\u2026'
                 : (sharedRoom ? 'Switch and review' : 'Switch');
@@ -4745,52 +4933,71 @@ function channelsOpenConnectSheet(prefill) {
             connect.textContent = 'Connection in progress';
             connect.disabled = true;
         } else {
-            if (titleElement) {
-                titleElement.textContent = manualEntry
-                    ? 'Connect to a hub'
-                    : 'Connect to ' + nextName + '?';
-            }
+            if (titleElement) titleElement.textContent = 'Connect to ' + nextName + '?';
             connect.textContent = connectBusy
                 ? 'Connecting\u2026'
                 : (sharedRoom ? 'Connect and review' : 'Connect');
             connect.disabled = connectBusy;
         }
+        if (forgetBusy) connect.disabled = true;
+        // A live, connecting or recovering hub saves itself again, so it is not offered.
+        if (forget) {
+            forget.hidden =
+                (mode.kind !== 'connect' && mode.kind !== 'switch');
+            forget.disabled = connectBusy || forgetBusy;
+        }
     }
 
-    destinationInput.addEventListener('input', function() {
-        var entered = destinationInput.value.trim().toLowerCase();
-        if (entered !== selectedHash) selectedLabel = '';
-        if (entered !== sharedDestination) sharedRoom = '';
-        error.textContent = '';
-        updateConnectionChoice();
-    });
+    if (forget) {
+        forget.addEventListener('click', function() {
+            var name = selectedLabel || _channelsTimelineHubName(selectedHub);
+            var proceed = typeof rsConfirm === 'function'
+                ? rsConfirm({
+                    title: 'Forget ' + name + '?',
+                    message: 'Its saved channels and access keys go with it. Local history stays on this device.',
+                    confirmText: 'Forget hub',
+                    danger: true
+                })
+                : Promise.resolve(true);
+            proceed.then(function(confirmed) {
+                if (!confirmed || connectBusy || forgetBusy) return;
+                if (openedEpoch !== _channelsHistoryEpoch) {
+                    built.dismiss();
+                    return;
+                }
+                forgetBusy = true;
+                error.textContent = '';
+                updateConnectionChoice();
+                channelsForgetHub(selectedHash).then(function() {
+                    built.dismiss();
+                    if (typeof showToast === 'function') showToast('Hub forgotten', 'toast-success', 1800);
+                }).catch(function(err) {
+                    forgetBusy = false;
+                    error.textContent = (err && err.message) || 'Could not forget this hub.';
+                    updateConnectionChoice();
+                });
+            });
+        });
+    }
 
     connect.addEventListener('click', function() {
-        var destination = destinationInput.value.trim().toLowerCase();
-        var nickname = nicknameInput.value.trim();
+        var destination = selectedHash;
+        var nickname = identity.value();
         var connectMode = _channelsHubConnectMode(destination);
         if (connectMode.kind === 'current' || connectMode.kind === 'recovering') {
             built.dismiss();
-            setTimeout(function() { channelsOpenHubOptions(); }, 220);
-            return;
-        }
-        if (!/^[0-9a-f]{32}$/.test(destination)) {
-            error.textContent = 'Enter a 32-character hexadecimal hub address.';
-            destinationField.hidden = false;
-            destinationInput.focus();
+            setTimeout(function() { channelsOpenHubDetails(); }, 220);
             return;
         }
         if (!nickname) {
             error.textContent = 'Choose a nickname for this session.';
-            identityRow.hidden = true;
-            nicknameField.hidden = false;
-            nicknameInput.focus();
+            identity.edit();
             return;
         }
         connectBusy = true;
         updateConnectionChoice();
         error.textContent = '';
-        var pendingShare = sharedRoom && destination === sharedDestination
+        var pendingShare = sharedRoom
             ? {
                 destination_hash: destination,
                 room: sharedRoom,
@@ -4822,10 +5029,10 @@ function channelsOpenConnectSheet(prefill) {
     built.footer.appendChild(cancel);
     built.footer.appendChild(connect);
     updateConnectionChoice();
-    _channelsPresentSheet(built, manualEntry ? destinationInput : connect);
+    _channelsPresentSheet(built, connect);
 }
 
-function _channelsSheetField(labelText, input) {
+function _channelsSheetField(labelText, input, labelAction) {
     var field = document.createElement('div');
     field.className = 'channel-sheet-field';
     var label = document.createElement('label');
@@ -4833,9 +5040,57 @@ function _channelsSheetField(labelText, input) {
     input.id = inputId;
     label.htmlFor = inputId;
     label.textContent = labelText;
-    field.appendChild(label);
+    if (labelAction) {
+        var labelRow = document.createElement('div');
+        labelRow.className = 'channel-sheet-field-label-row';
+        labelRow.appendChild(label);
+        labelRow.appendChild(labelAction);
+        field.appendChild(labelRow);
+    } else {
+        field.appendChild(label);
+    }
     field.appendChild(input);
     return field;
+}
+
+function _channelsBuildNicknameChoice(defaultNick) {
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ui-input';
+    input.placeholder = 'Nickname for this session';
+    input.maxLength = 32;
+    input.value = defaultNick;
+    var field = _channelsSheetField('Nickname', input);
+    field.hidden = true;
+
+    var row = document.createElement('div');
+    row.className = 'channel-connection-identity';
+    var copy = document.createElement('span');
+    var label = document.createElement('span');
+    label.textContent = 'Joining as';
+    var name = document.createElement('strong');
+    name.textContent = defaultNick;
+    copy.appendChild(label);
+    copy.appendChild(name);
+    var change = document.createElement('button');
+    change.type = 'button';
+    change.className = 'channel-connection-change';
+    change.textContent = 'Change';
+    function edit() {
+        row.hidden = true;
+        field.hidden = false;
+        input.focus();
+        input.select();
+    }
+    change.addEventListener('click', edit);
+    row.appendChild(copy);
+    row.appendChild(change);
+    return {
+        row: row,
+        field: field,
+        edit: edit,
+        value: function() { return input.value.trim(); }
+    };
 }
 
 function _channelsPresentSheet(built, initialFocus) {
@@ -4850,7 +5105,7 @@ function _channelsPresentSheet(built, initialFocus) {
         }
         if (event.key === 'Enter' &&
                 (event.target.tagName === 'INPUT' || event.target.tagName === 'SELECT')) {
-            var primary = built.sheet.querySelector('.nr-btn-primary:not(:disabled)');
+            var primary = built.sheet.querySelector('.ui-btn--primary:not(:disabled)');
             if (primary) {
                 event.preventDefault();
                 primary.click();
@@ -4873,7 +5128,7 @@ function _channelsPresentSheet(built, initialFocus) {
     if (RS.gestures && typeof RS.gestures.attachDragDismiss === 'function') {
         RS.gestures.attachDragDismiss(built.sheet, {
             axis: 'y',
-            handleSelector: '.bottom-sheet-handle',
+            handleSelector: '.ui-dialog-handle',
             blockIfScrolled: true,
             skipIf: function(event) {
                 return !!event.target.closest('button, input, textarea, select');
@@ -4887,6 +5142,200 @@ function _channelsPresentSheet(built, initialFocus) {
         if (RS.ui && typeof RS.ui.focusAfterUpdate === 'function') RS.ui.focusAfterUpdate(initialFocus);
         else if (!_channelsCompact()) initialFocus.focus();
     }, 250);
+}
+
+// One entry for a hub this device has not heard: its link, QR code, or address.
+function channelsOpenAddressSheet(options) {
+    if (typeof _rsBuildSheet !== 'function') return;
+    options = options || {};
+    if (!options.public_consent_checked) {
+        _channelsEnsurePublicConsent().then(function(accepted) {
+            if (!accepted) return;
+            channelsOpenAddressSheet(Object.assign({}, options, {
+                public_consent_checked: true
+            }));
+        }).catch(function(err) {
+            if (typeof showToast === 'function') {
+                showToast((err && err.message) || 'Could not load channel safety settings.', 'toast-error', 5000);
+            }
+        });
+        return;
+    }
+    var built = _rsBuildSheet({ title: 'Add a hub by address' }, function() {});
+    built.sheet.classList.add('channel-connect-sheet', 'channel-address-sheet');
+
+    var lead = document.createElement('p');
+    lead.className = 'channel-sheet-copy';
+    lead.textContent = 'Ask the hub\u2019s host for its link, QR code, or address.';
+    built.body.appendChild(lead);
+
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ui-input ui-input--mono';
+    input.placeholder = 'ratspeak:// link or 32 characters';
+    input.maxLength = 230;
+    input.autocomplete = 'off';
+    input.setAttribute('autocorrect', 'off');
+    input.setAttribute('autocapitalize', 'none');
+    input.setAttribute('spellcheck', 'false');
+
+    var paste = document.createElement('button');
+    paste.type = 'button';
+    paste.className = 'channel-connection-change';
+    paste.textContent = 'Paste';
+    paste.setAttribute('aria-label', 'Paste hub address');
+    paste.hidden = !navigator.clipboard || typeof navigator.clipboard.readText !== 'function';
+    paste.addEventListener('click', function() {
+        // A toast would sit dimmed under this sheet's scrim.
+        function unavailable() {
+            error.textContent = 'Could not read the clipboard. Type or paste into the field.';
+        }
+        var reading;
+        try {
+            reading = navigator.clipboard.readText();
+        } catch (_) {
+            unavailable();
+            return;
+        }
+        Promise.resolve(reading).then(function(text) {
+            input.value = String(text || '').trim().slice(0, input.maxLength);
+            sync();
+        }, unavailable);
+    });
+    built.body.appendChild(_channelsSheetField('Hub address', input, paste));
+
+    var scan = _channelsBuildLinkMethod(
+        'Scan QR code',
+        'Use the camera or choose an image',
+        _channelsActionIcon('scan')
+    );
+    scan.hidden = !RS.qr || typeof RS.qr.openScanner !== 'function';
+    scan.addEventListener('click', function() {
+        built.dismiss();
+        setTimeout(channelsScanSharedChannel, 220);
+    });
+    built.body.appendChild(scan);
+
+    var identity = _channelsBuildNicknameChoice(
+        channelsSnapshot.nickname || _channelsDefaultNickname()
+    );
+    built.body.appendChild(identity.row);
+    built.body.appendChild(identity.field);
+
+    var error = document.createElement('div');
+    error.className = 'channel-sheet-error';
+    error.setAttribute('aria-live', 'polite');
+    built.body.appendChild(error);
+
+    var cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'ui-btn ui-btn--quiet ui-desk-only';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', function() { built.dismiss(); });
+    // Replacing a live hub is confirmed on the review sheet, never from here.
+    var review = _channelsIsConnected() || _channelsIsConnecting();
+    var idleText = review ? 'Review' : 'Connect';
+    var connect = document.createElement('button');
+    connect.type = 'button';
+    connect.className = 'ui-btn ui-btn--primary';
+    var busy = false;
+
+    function sync() {
+        error.textContent = '';
+        connect.disabled = busy || !input.value.trim();
+    }
+
+    function setBusy(text) {
+        busy = !!text;
+        connect.textContent = text || idleText;
+        connect.disabled = busy || !input.value.trim();
+    }
+
+    function fail(message) {
+        setBusy('');
+        error.textContent = message;
+    }
+
+    // A link is read by the native parser; a bare address needs none.
+    function resolveTarget(raw) {
+        if (/^[0-9a-f]{32}$/i.test(raw)) {
+            return Promise.resolve({ destination: raw.toLowerCase(), room: null });
+        }
+        if (!/^ratspeak:\/\//i.test(raw)) {
+            return Promise.reject(new Error(
+                'Enter a ratspeak:// link or a 32-character hub address.'
+            ));
+        }
+        return RS.invoke('api_preview_channel_share', { payload: raw }).then(function(target) {
+            return {
+                destination: String(target.hub_destination_hash || '').toLowerCase(),
+                room: target.room || null
+            };
+        }, function(previewError) {
+            throw new Error((previewError && previewError.message) ||
+                'That is not a valid Ratspeak link.');
+        });
+    }
+
+    function proceed(target) {
+        var nickname = identity.value();
+        var known = _channelsHubByDestination(target.destination);
+        var label = known.label || known.announced_name || '';
+        if (review || _channelsHubConnectMode(target.destination).kind !== 'connect') {
+            built.dismiss();
+            setTimeout(function() {
+                channelsOpenConnectSheet({
+                    destination_hash: target.destination,
+                    announced_name: label,
+                    nickname: nickname,
+                    shared_room: target.room,
+                    public_consent_checked: true
+                });
+            }, 220);
+            return;
+        }
+        setBusy('Connecting\u2026');
+        var pendingShare = target.room
+            ? {
+                destination_hash: target.destination,
+                room: target.room,
+                generation: Number(channelsSnapshot.generation)
+            }
+            : null;
+        channelsPendingShareJoin = pendingShare;
+        channelsConnectToHub({
+            destination_hash: target.destination,
+            announced_name: label,
+            nickname: nickname
+        }, { preserve_pending_share: true }).then(function() {
+            built.dismiss();
+        }).catch(function(err) {
+            if (channelsPendingShareJoin === pendingShare) channelsPendingShareJoin = null;
+            fail((err && err.message) || 'Could not connect to this hub.');
+        });
+    }
+
+    connect.addEventListener('click', function() {
+        var raw = input.value.trim();
+        if (busy || !raw) return;
+        if (!identity.value()) {
+            error.textContent = 'Choose a nickname for this session.';
+            identity.edit();
+            return;
+        }
+        setBusy('Checking\u2026');
+        error.textContent = '';
+        resolveTarget(raw).then(proceed, function(err) {
+            fail(err.message);
+            input.focus();
+        });
+    });
+    input.addEventListener('input', sync);
+
+    built.footer.appendChild(cancel);
+    built.footer.appendChild(connect);
+    setBusy('');
+    _channelsPresentSheet(built, input);
 }
 
 function channelsOpenJoinSheet(prefillRoom, options) {
@@ -4934,7 +5383,7 @@ function channelsOpenJoinSheet(prefillRoom, options) {
 
     var roomInput = document.createElement('input');
     roomInput.type = 'text';
-    roomInput.className = 'nr-input-sm';
+    roomInput.className = 'ui-input';
     roomInput.placeholder = 'Channel name';
     roomInput.autocomplete = 'off';
     roomInput.setAttribute('autocorrect', 'off');
@@ -4957,21 +5406,25 @@ function channelsOpenJoinSheet(prefillRoom, options) {
     privateBody.className = 'channel-private-access-body';
     var keyInput = document.createElement('input');
     keyInput.type = 'password';
-    keyInput.className = 'nr-input-sm';
+    keyInput.className = 'ui-input';
     keyInput.placeholder = 'Access key';
     keyInput.autocomplete = 'off';
     keyInput.maxLength = 1024;
     privateBody.appendChild(_channelsSheetField('Access key', keyInput));
     var rememberRow = document.createElement('label');
-    rememberRow.className = 'rs-dialog-checkbox-row channel-key-remember';
+    rememberRow.className = 'ui-check-row channel-key-remember';
     rememberRow.hidden = true;
     var rememberKey = document.createElement('input');
     rememberKey.type = 'checkbox';
     rememberKey.checked = true;
     rememberKey.disabled = true;
+    var rememberBox = document.createElement('span');
+    rememberBox.className = 'ui-check';
+    rememberBox.innerHTML = RS.kit.icon('check');
     var rememberLabel = document.createElement('span');
     rememberLabel.textContent = 'Remember for reconnect';
     rememberRow.appendChild(rememberKey);
+    rememberRow.appendChild(rememberBox);
     rememberRow.appendChild(rememberLabel);
     privateBody.appendChild(rememberRow);
     var note = document.createElement('p');
@@ -5014,12 +5467,12 @@ function channelsOpenJoinSheet(prefillRoom, options) {
 
     var cancel = document.createElement('button');
     cancel.type = 'button';
-    cancel.className = 'nr-btn nr-btn-secondary';
+    cancel.className = 'ui-btn ui-btn--quiet ui-desk-only';
     cancel.textContent = 'Cancel';
     cancel.addEventListener('click', function() { built.dismiss(); });
     var join = document.createElement('button');
     join.type = 'button';
-    join.className = 'nr-btn nr-btn-primary';
+    join.className = 'ui-btn ui-btn--primary';
     join.textContent = 'Join';
     join.addEventListener('click', function() {
         var room = roomInput.value.trim().toLowerCase();
@@ -5061,10 +5514,16 @@ function channelsOpenJoinSheet(prefillRoom, options) {
     _channelsPresentSheet(built, normalizedPrefill ? join : roomInput);
 }
 
-function _channelsHubProfileDetail(labelText, value, mono) {
+function _channelsHubProfileDetail(labelText, value, mono, hashNoun) {
     var row = _channelsRoomDetail(labelText, value);
     row.classList.add('channel-hub-profile-detail');
-    if (mono) row.querySelector('strong').classList.add('mono');
+    var strong = row.querySelector('strong');
+    // A hash is the kit's copyable hash, in full.
+    if (hashNoun && /^[0-9a-f]{32}$/.test(String(value))) {
+        strong.innerHTML = RS.kit.hash.copy(value, { form: 'full', noun: hashNoun });
+    } else if (mono) {
+        strong.classList.add('mono');
+    }
     return row;
 }
 
@@ -5104,16 +5563,9 @@ function _channelsHubCapability(labelText, description, enabled) {
 }
 
 function _channelsActionIcon(kind) {
-    if (kind === 'share') {
-        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4"/></svg>';
-    }
-    if (kind === 'copy') {
-        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-    }
-    if (kind === 'leave') {
-        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M14 3h5a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-5"/></svg>';
-    }
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
+    if (kind === 'copy') return RS.kit.icon('copy');
+    if (kind === 'scan') return RS.kit.icon('qr');
+    return RS.kit.icon('info');
 }
 
 function _channelsDisconnectFromHub(control) {
@@ -5133,71 +5585,11 @@ function _channelsDisconnectFromHub(control) {
     });
 }
 
-function channelsOpenHubOptions(eventOrTrigger) {
-    if (!channelsSnapshot.hub) return;
-    var trigger = eventOrTrigger && eventOrTrigger.currentTarget
-        ? eventOrTrigger.currentTarget
-        : (eventOrTrigger && eventOrTrigger.nodeType === 1 ? eventOrTrigger : null);
-    if (!trigger || !RS.ui || typeof RS.ui.openActionMenu !== 'function') {
-        channelsOpenHubDetails();
-        return;
-    }
-    var hub = channelsSnapshot.hub;
-    var displayName = _channelsHubName(hub);
-    var canceling = _channelsIsConnecting();
-    RS.ui.openActionMenu(trigger, [
-        {
-            label: 'View hub details',
-            icon: _channelsActionIcon('info'),
-            onSelect: channelsOpenHubDetails
-        },
-        {
-            label: 'Share hub',
-            icon: _channelsActionIcon('share'),
-            onSelect: function() {
-                channelsOpenChannelShare(hub.destination_hash, null);
-            }
-        },
-        {
-            label: 'Copy address',
-            icon: _channelsActionIcon('copy'),
-            onSelect: function() {
-                RS.copyText(hub.destination_hash).then(function(ok) {
-                    if (typeof showToast === 'function') {
-                        showToast(ok ? 'Hub address copied' : 'Could not copy', ok ? 'toast-success' : 'toast-error', 1800);
-                    }
-                });
-            }
-        },
-        { separator: true },
-        {
-            label: canceling ? 'Cancel connection' : 'Disconnect',
-            icon: _channelsActionIcon('leave'),
-            danger: true,
-            onSelect: function() {
-                var proceed = typeof rsConfirm === 'function'
-                    ? rsConfirm({
-                        title: canceling ? 'Cancel connection?' : 'Disconnect from ' + displayName + '?',
-                        message: canceling
-                            ? 'Stop this connection attempt.'
-                            : 'Live channel sessions will end. Local history stays on this device.',
-                        confirmText: canceling ? 'Cancel connection' : 'Disconnect',
-                        danger: true
-                    })
-                    : Promise.resolve(true);
-                proceed.then(function(confirmed) {
-                    if (confirmed) _channelsDisconnectFromHub();
-                });
-            }
-        }
-    ], { title: displayName, showTitle: false });
-}
-
 function channelsOpenHubDetails() {
     if (!channelsSnapshot.hub || typeof _rsBuildSheet !== 'function') return;
     var profile = _channelsHubProfileModel();
     var hub = profile.hub;
-    var built = _rsBuildSheet({ title: profile.display_name }, function() {});
+    var built = _rsBuildSheet({ title: profile.display_name, size: 'md' }, function() {});
     built.sheet.classList.add('channel-hub-profile-sheet');
     built.body.classList.add('channel-hub-profile');
 
@@ -5268,12 +5660,14 @@ function channelsOpenHubDetails() {
     identityDetails.appendChild(_channelsHubProfileDetail(
         'Destination',
         profile.destination_hash || 'Unavailable',
-        true
+        true,
+        'Hub address'
     ));
     identityDetails.appendChild(_channelsHubProfileDetail(
         'Hub identity',
         profile.identity_hash || 'Unavailable',
-        true
+        true,
+        'Identity hash'
     ));
     if (profile.authenticated_name) {
         identityDetails.appendChild(_channelsHubProfileDetail(
@@ -5399,13 +5793,13 @@ function channelsOpenHubDetails() {
     var trust = document.createElement('div');
     trust.className = 'channel-sheet-trust-note';
     trust.innerHTML = profile.authenticated_session
-        ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>The destination and Link are authenticated and encrypted. The hub operator can still read, moderate, and relay everything posted to its channels.</span>'
+        ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>The destination and Link are authenticated and encrypted. The hub operator can still read, moderate, and forward everything posted to its channels.</span>'
         : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>Ratspeak authenticates the destination and Link before any channel action. This view is not proof of an active session.</span>';
     built.body.appendChild(trust);
 
     var copyButton = document.createElement('button');
     copyButton.type = 'button';
-    copyButton.className = 'nr-btn nr-btn-secondary';
+    copyButton.className = 'ui-btn';
     copyButton.textContent = 'Copy address';
     copyButton.addEventListener('click', function() {
         RS.copyText(hub.destination_hash).then(function(ok) {
@@ -5414,7 +5808,7 @@ function channelsOpenHubDetails() {
     });
     var shareButton = document.createElement('button');
     shareButton.type = 'button';
-    shareButton.className = 'nr-btn nr-btn-secondary';
+    shareButton.className = 'ui-btn';
     shareButton.textContent = 'Share hub';
     shareButton.addEventListener('click', function() {
         built.dismiss();
@@ -5430,12 +5824,12 @@ function channelsOpenHubDetails() {
 
     var close = document.createElement('button');
     close.type = 'button';
-    close.className = 'nr-btn nr-btn-secondary';
+    close.className = 'ui-btn ui-btn--quiet ui-desk-only';
     close.textContent = 'Close';
     close.addEventListener('click', built.dismiss);
     var disconnect = document.createElement('button');
     disconnect.type = 'button';
-    disconnect.className = 'nr-btn nr-btn-danger';
+    disconnect.className = 'ui-btn ui-btn--danger';
     disconnect.textContent = _channelsIsConnecting() ? 'Cancel connection' : 'Disconnect';
     disconnect.addEventListener('click', function() {
         var canceling = _channelsIsConnecting();
@@ -5461,26 +5855,109 @@ function channelsOpenHubDetails() {
     _channelsPresentSheet(built, copyButton);
 }
 
+// Every channel alerts only when someone @-mentions you; Notify for all messages, off by default, alerts for
+// every post. The host applies it for every app. A room Muted in an earlier version
+// reads as off.
+function _channelsNotifiesAll(unread) {
+    return !!unread && unread.notification_level === 'all';
+}
+
+function _channelsSetNotifyAll(context, unread, on) {
+    var previous = unread.notification_level;
+    var level = on ? 'all' : 'mentions';
+    unread.notification_level = level;
+    return RS.invoke('set_channel_room_notification_level', {
+        args: {
+            hub_destination_hash: context.hub_destination_hash,
+            room: context.room_name,
+            notification_level: level
+        }
+    }).then(function() {
+        return channelsRefreshUnread();
+    }, function(error) {
+        unread.notification_level = previous;
+        if (typeof showToast === 'function') {
+            showToast((error && error.message) || 'Could not update channel notifications', 'toast-error', 3200);
+        }
+        throw error;
+    });
+}
+
+// The kit's switch row in the channel's settings.
+function _channelsNotifyAllRow(context, unread) {
+    var seq = ++_channelsFieldSeq;
+    var group = document.createElement('div');
+    group.className = 'ui-group channel-room-notify';
+    var row = document.createElement('div');
+    row.className = 'ui-prop';
+    var text = document.createElement('span');
+    text.className = 'ui-prop-text';
+    var label = document.createElement('span');
+    label.className = 'ui-prop-label';
+    label.id = 'channel-notify-all-label-' + seq;
+    label.textContent = 'Notify for all messages';
+    var desc = document.createElement('span');
+    desc.className = 'ui-prop-desc';
+    desc.id = 'channel-notify-all-desc-' + seq;
+    desc.textContent = 'When this is off, you’re notified only when someone @-mentions you.';
+    text.appendChild(label);
+    text.appendChild(desc);
+    var toggle = document.createElement('label');
+    toggle.className = 'ui-switch';
+    var input = document.createElement('input');
+    input.type = 'checkbox';
+    input.setAttribute('role', 'switch');
+    input.setAttribute('aria-labelledby', label.id);
+    input.setAttribute('aria-describedby', desc.id);
+    input.checked = _channelsNotifiesAll(unread);
+    var track = document.createElement('span');
+    track.className = 'track';
+    toggle.appendChild(input);
+    toggle.appendChild(track);
+    row.appendChild(text);
+    row.appendChild(toggle);
+    group.appendChild(row);
+    input.addEventListener('change', function() {
+        var wanted = !!input.checked;
+        input.disabled = true;
+        _channelsSetNotifyAll(context, unread, wanted).catch(function() {
+            input.checked = _channelsNotifiesAll(unread);
+        }).then(function() {
+            input.disabled = false;
+        });
+    });
+    return { group: group, input: input };
+}
+
 function channelsOpenRoomOptions(eventOrTrigger) {
     var room = _channelsSelectedRoomView();
     var context = _channelsHistoryContext(room);
     if (!room || !context) return;
     var trigger = eventOrTrigger && eventOrTrigger.currentTarget
         ? eventOrTrigger.currentTarget
-        : null;
-    if (!trigger || !RS.ui || typeof RS.ui.openActionMenu !== 'function') {
+        : (eventOrTrigger && eventOrTrigger.nodeType === 1 ? eventOrTrigger : null);
+    if (!trigger) {
         channelsOpenRoomDetails();
         return;
     }
+    var unread = _channelsRoomUnreadState(context.hub_destination_hash, context.room_name);
     var items = [
         {
             label: 'Channel settings',
-            icon: _channelsActionIcon('info'),
+            icon: 'settings',
             onSelect: channelsOpenRoomDetails
         },
         {
+            label: 'Notify for all messages',
+            icon: 'bell',
+            checked: _channelsNotifiesAll(unread),
+            onSelect: function() {
+                _channelsSetNotifyAll(context, unread, !_channelsNotifiesAll(unread)).catch(function() {});
+            }
+        },
+        {
             label: 'Share channel',
-            icon: _channelsActionIcon('share'),
+            icon: 'qr',
             onSelect: function() {
                 channelsOpenChannelShare(
                     context.hub_destination_hash,
@@ -5497,17 +5974,26 @@ function channelsOpenRoomOptions(eventOrTrigger) {
         items.push({ separator: true });
         items.push({
             label: sameHub ? 'Rejoin channel' : 'Connect to hub',
-            icon: _channelsActionIcon('leave'),
+            icon: 'channels',
             onSelect: function() {
                 if (sameHub) channelsOpenJoinSheet(context.room_name);
                 else channelsOpenConnectSheet(_channelsHubByDestination(context.hub_destination_hash));
             }
         });
+        var indexed = _channelsRoomIndexEntry(context.hub_destination_hash, context.room_name);
+        if (indexed && indexed.saved) {
+            items.push({
+                label: 'Forget channel',
+                icon: 'trash',
+                danger: true,
+                onSelect: function() { _channelsConfirmForgetRoom(context); }
+            });
+        }
     } else {
         items.push({ separator: true });
         items.push({
             label: room.phase === 'joining' ? 'Cancel join' : 'Leave channel',
-            icon: _channelsActionIcon('leave'),
+            icon: 'x-circle',
             danger: room.phase === 'joined',
             disabled: room.phase === 'parting',
             onSelect: function() {
@@ -5530,9 +6016,45 @@ function channelsOpenRoomOptions(eventOrTrigger) {
             }
         });
     }
-    RS.ui.openActionMenu(trigger, items, {
+    RS.kit.menu(trigger, {
         title: _channelsRoomDisplayName(room.name),
-        showTitle: false
+        items: items,
+        align: 'start'
+    });
+}
+
+function _channelsConfirmForgetRoom(context) {
+    var epoch = _channelsHistoryEpoch;
+    var proceed = typeof rsConfirm === 'function'
+        ? rsConfirm({
+            title: 'Forget ' + _channelsRoomDisplayName(context.room_name) + '?',
+            message: 'Any saved access key goes with it. Local history stays on this device.',
+            confirmText: 'Forget channel',
+            danger: true
+        })
+        : Promise.resolve(true);
+    return proceed.then(function(confirmed) {
+        if (!confirmed || epoch !== _channelsHistoryEpoch) return null;
+        return channelsForgetRoom(context.hub_destination_hash, context.room_name).then(function(result) {
+            // A room with no local history has nothing left to show.
+            var selected = channelsHistorySelection;
+            if (selected && !_channelsRoomIndexEntry(context.hub_destination_hash, context.room_name) &&
+                    _channelsHistoryKey(selected.hub_destination_hash, selected.room_name) === context.key) {
+                channelsHistorySelection = null;
+                renderChannels();
+                if (_channelsCompact() && RS.viewStack && RS.viewStack.top() &&
+                        RS.viewStack.top().viewId === 'channel-detail') {
+                    RS.viewStack.pop();
+                }
+            }
+            if (typeof showToast === 'function') showToast('Channel forgotten', 'toast-success', 1800);
+            return result;
+        }, function(err) {
+            if (typeof showToast === 'function') {
+                showToast((err && err.message) || 'Could not forget channel', 'toast-error', 3200);
+            }
+            return null;
+        });
     });
 }
 
@@ -5568,64 +6090,13 @@ function channelsOpenRoomDetails() {
     }
 
     var unread = _channelsRoomUnreadState(context.hub_destination_hash, context.room_name);
-    var notificationSelect = document.createElement('select');
-    notificationSelect.className = 'nr-select channel-room-notification-select';
-    [
-        ['mentions', 'Mentions'],
-        ['all', 'All activity'],
-        ['mute', 'Muted']
-    ].forEach(function(choice) {
-        var option = document.createElement('option');
-        option.value = choice[0];
-        option.textContent = choice[1];
-        notificationSelect.appendChild(option);
-    });
-    notificationSelect.value = unread.notification_level;
-    var policyNote = document.createElement('p');
-    policyNote.className = 'channel-room-notification-note';
-    var policyNoteId = 'channel-room-notification-note-' + (++_channelsFieldSeq);
-    policyNote.id = policyNoteId;
-    notificationSelect.setAttribute('aria-describedby', policyNoteId);
-    function renderPolicyNote() {
-        if (notificationSelect.value === 'all') {
-            policyNote.textContent = 'Notify for every new post.';
-        } else if (notificationSelect.value === 'mute') {
-            policyNote.textContent = 'Keep unread counts without alerts.';
-        } else {
-            policyNote.textContent = 'Notify only when you are mentioned.';
-        }
-    }
-    renderPolicyNote();
-    built.body.appendChild(_channelsSheetField('Notifications', notificationSelect));
-    built.body.appendChild(policyNote);
-    notificationSelect.addEventListener('change', function() {
-        var previous = unread.notification_level;
-        var selected = notificationSelect.value;
-        renderPolicyNote();
-        notificationSelect.disabled = true;
-        RS.invoke('set_channel_room_notification_level', {
-            args: {
-                hub_destination_hash: context.hub_destination_hash,
-                room: context.room_name,
-                notification_level: selected
-            }
-        }).then(function() {
-            unread.notification_level = selected;
-            return channelsRefreshUnread();
-        }).catch(function(error) {
-            notificationSelect.value = previous;
-            renderPolicyNote();
-            if (typeof showToast === 'function') {
-                showToast((error && error.message) || 'Could not update channel notifications', 'toast-error', 3200);
-            }
-        }).then(function() {
-            notificationSelect.disabled = false;
-        });
-    });
+    var notifyAll = _channelsNotifyAllRow(context, unread);
+    built.body.appendChild(notifyAll.group);
+    var notificationSelect = notifyAll.input;
 
     var share = document.createElement('button');
     share.type = 'button';
-    share.className = 'nr-btn nr-btn-secondary';
+    share.className = 'ui-btn';
     share.textContent = 'Share';
     share.addEventListener('click', function() {
         built.dismiss();
@@ -5640,7 +6111,7 @@ function channelsOpenRoomDetails() {
     if (room.history_only) {
         var close = document.createElement('button');
         close.type = 'button';
-        close.className = 'nr-btn nr-btn-secondary';
+        close.className = 'ui-btn ui-btn--quiet ui-desk-only';
         close.textContent = 'Close';
         close.addEventListener('click', built.dismiss);
         var activeHub = channelsSnapshot.hub && channelsSnapshot.hub.destination_hash;
@@ -5648,7 +6119,7 @@ function channelsOpenRoomDetails() {
             String(activeHub || '').toLowerCase() === context.hub_destination_hash;
         var open = document.createElement('button');
         open.type = 'button';
-        open.className = 'nr-btn nr-btn-primary';
+        open.className = 'ui-btn ui-btn--primary';
         open.textContent = sameHub ? 'Rejoin channel' : 'Connect to hub';
         open.addEventListener('click', function() {
             built.dismiss();
@@ -5667,7 +6138,7 @@ function channelsOpenRoomDetails() {
     if (room.phase === 'error') {
         var retry = document.createElement('button');
         retry.type = 'button';
-        retry.className = 'nr-btn nr-btn-primary';
+        retry.className = 'ui-btn ui-btn--primary';
         retry.textContent = 'Try again';
         retry.addEventListener('click', function() {
             built.dismiss();
@@ -5677,7 +6148,7 @@ function channelsOpenRoomDetails() {
     }
     var leave = document.createElement('button');
     leave.type = 'button';
-    leave.className = room.phase === 'joined' ? 'nr-btn nr-btn-danger' : 'nr-btn nr-btn-secondary';
+    leave.className = room.phase === 'joined' ? 'ui-btn ui-btn--danger' : 'ui-btn';
     leave.textContent = room.phase === 'joining' ? 'Cancel join' : (room.phase === 'parting' ? 'Leaving\u2026' : 'Leave channel');
     leave.disabled = room.phase === 'parting';
     leave.addEventListener('click', function() {
@@ -5774,10 +6245,12 @@ function channelsSendMessage() {
     var input = _channelsEl('channel-message-input');
     var room = channelsActiveRoom ? _channelsRoomByName(channelsActiveRoom) : null;
     if (!input || !room || room.phase !== 'joined' || _channelsSendPending) return;
-    var text = input.value;
+    var draft = input.value;
+    if (!draft.trim()) return;
+    var reply = _channelsReply;
+    var text = _channelsComposedText(draft);
     var bodyBytes = _channelsUtf8Length(_channelsMessageBody(text));
     var limit = _channelsMessageLimit();
-    if (!text.trim()) return;
     if (bodyBytes > limit) {
         if (typeof showToast === 'function') showToast('Channel message exceeds the hub limit', 'toast-warning', 3000);
         return;
@@ -5799,25 +6272,29 @@ function channelsSendMessage() {
         input.style.height = '';
         input.scrollTop = 0;
     }
+    if (text !== draft) _channelsClearReply();
     if (shouldRestoreComposerFocus && RS.composer) {
         RS.composer.focusWithoutScroll(input);
     }
     _channelsUpdateComposer();
-    if (document.documentElement.classList.contains('keyboard-open') && RS.chatScroll) {
-        RS.chatScroll.pinToBottom(_channelsEl('channel-transcript'));
-    }
+    // Like Direct Messages, sending returns the reader to the latest message.
+    RS.chatScroll.pinToBottom(_channelsEl('channel-transcript'));
 
     request.then(function(result) {
         return _channelsHandleComposerResult(result, room.name);
     }).catch(function(error) {
         if (!input.value) {
-            input.value = text;
+            input.value = draft;
+            if (text !== draft && !_channelsReply) {
+                _channelsReply = reply;
+                _channelsRenderReplyPreview();
+            }
             if (typeof RS !== 'undefined' && RS.composer && typeof RS.composer.resize === 'function') RS.composer.resize(input);
             else {
                 input.style.height = 'auto';
                 input.style.height = Math.min(input.scrollHeight, 124) + 'px';
             }
-            if (document.documentElement.classList.contains('keyboard-open') && RS.chatScroll) {
+            if (document.documentElement.classList.contains('keyboard-open')) {
                 RS.chatScroll.pinToBottom(_channelsEl('channel-transcript'));
             }
         }
@@ -5833,17 +6310,13 @@ function _channelsBindUI() {
         var actionEl = event.target.closest && event.target.closest('[data-channel-action]');
         if (!actionEl) return;
         var action = actionEl.dataset.channelAction;
-        if (action === 'add' || action === 'manage-hub') {
-            if (typeof channelsOpenAddSheet === 'function') channelsOpenAddSheet();
-            else channelsOpenConnectSheet();
-        } else if (action === 'hub-actions') {
-            if (channelsSnapshot.hub) channelsOpenHubOptions(actionEl);
-            else if (typeof channelsOpenAddSheet === 'function') channelsOpenAddSheet();
-            else channelsOpenConnectSheet();
-        } else if (action === 'connect') channelsOpenHubSwitcher();
+        if (action === 'reconnect') channelsReconnect(actionEl);
+        else if (action === 'open-network') {
+            if (RS.netShell) RS.netShell.open();
+        } else if (action === 'add-address') channelsOpenAddressSheet();
         else if (action === 'open-owned-hub' && typeof channelHubOpenOwnHub === 'function') channelHubOpenOwnHub();
         else if (action === 'join') channelsOpenJoinSheet();
-        else if (action === 'hub-info') channelsOpenHubOptions();
+        else if (action === 'hub-info') channelsOpenHubDetails();
         else if (action === 'disconnect') channelsDisconnect();
         else if (action === 'retry-room') channelsOpenJoinSheet(actionEl.dataset.room || '');
         else if (action === 'leave-room') {
@@ -5855,34 +6328,20 @@ function _channelsBindUI() {
         }
     });
 
-    var connect = _channelsEl('channels-connect-btn');
-    if (connect) connect.addEventListener('click', function() {
-        if (typeof channelsOpenAddSheet === 'function') channelsOpenAddSheet();
-        else channelsOpenConnectSheet();
-    });
-    var join = _channelsEl('channels-join-btn');
-    if (join) join.addEventListener('click', function() { channelsOpenJoinSheet(); });
-    var hubStrip = _channelsEl('channel-hub-strip');
-    if (hubStrip) hubStrip.addEventListener('animationend', function(event) {
-        if (event.animationName === 'channelHubSignalLap') {
-            hubStrip.classList.remove('link-arrived');
-        }
-    });
-    var hubMenu = _channelsEl('channel-hub-menu-btn');
-    if (hubMenu) hubMenu.addEventListener('click', function() {
-        if (typeof channelsOpenAddSheet === 'function') channelsOpenAddSheet();
-        else channelsOpenConnectSheet();
-    });
-    var roomMenu = _channelsEl('channel-room-menu-btn');
-    if (roomMenu) roomMenu.addEventListener('click', channelsOpenRoomOptions);
+    var who = _channelsEl('channel-room-who');
+    if (who) who.addEventListener('click', channelsOpenRoomOptions);
     var back = _channelsEl('channel-room-back-btn');
     if (back) back.addEventListener('click', function() {
-        if (RS.viewStack && RS.viewStack.top() && RS.viewStack.top().viewId === 'channel-detail') RS.viewStack.pop();
+        if (RS.viewStack && RS.viewStack.top() && RS.viewStack.top().viewId === 'channel-detail') RS.viewStack.back();
     });
     var members = _channelsEl('channel-members-toggle');
     if (members) members.addEventListener('click', function() {
         var layout = _channelsEl('channels-layout');
-        if (layout) layout.classList.toggle('members-open');
+        if (layout) layout.classList.add('members-open');
+        _channelsSyncMembersToggle();
+        // The people button hides while the panel is open; focus moves to the panel's own close.
+        var close = _channelsEl('channel-members-close');
+        if (close && close.focus) close.focus();
     });
     var membersClose = _channelsEl('channel-members-close');
     if (membersClose) membersClose.addEventListener('click', channelsCloseMemberPane);
@@ -5921,19 +6380,25 @@ function _channelsBindUI() {
                 if (channelGrowRaf) cancelAnimationFrame(channelGrowRaf);
                 channelGrowRaf = requestAnimationFrame(function() {
                     channelGrowRaf = null;
-                    if (RS.chatScroll) {
-                        RS.chatScroll.pinToBottom(_channelsEl('channel-transcript'));
-                    }
+                    RS.chatScroll.pinToBottom(_channelsEl('channel-transcript'));
                 });
             }
         });
         input.addEventListener('keydown', function(event) {
-            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !isMobile()) {
+            if (RS.composer.shouldSendOnEnter(event)) {
                 event.preventDefault();
                 channelsSendMessage();
             }
         });
     }
+    var extras = _channelsEl('channel-composer-extras');
+    if (extras) extras.addEventListener('click', function(event) {
+        if (!event.target.closest || !event.target.closest('[data-cmp-close]')) return;
+        _channelsClearReply();
+        if (input && RS.composer && typeof RS.composer.focusWithoutScroll === 'function') {
+            RS.composer.focusWithoutScroll(input);
+        }
+    });
     var send = _channelsEl('channel-send-btn');
     if (send && input && RS.composer) {
         RS.composer.bindTapToSend(send, input, channelsSendMessage);
@@ -5950,7 +6415,6 @@ RS.listen('channels_snapshot', function(snapshot) {
     channelsApplySnapshot(snapshot);
 });
 
-RS.listen('app_settings_updated', _channelsApplyPublicConsentSettings);
 
 RS.listen('contact_blocked', function(data) {
     var hash = String(data && data.hash || '').trim().toLowerCase();
@@ -5990,11 +6454,7 @@ RS.listen('announce_received', function() {
 });
 
 RS.listen('lxmf_identity', function() {
-    if (typeof _channelsHubSwitcherDismiss === 'function') {
-        var dismissHubSwitcher = _channelsHubSwitcherDismiss;
-        _channelsHubSwitcherDismiss = null;
-        dismissHubSwitcher();
-    }
+    if (_channelsHubMenu) RS.kit.closeMenu();
     channelsSavedHubs = [];
     channelsSavedRooms = [];
     channelsRoomIndex = [];
@@ -6025,6 +6485,8 @@ RS.listen('lxmf_identity', function() {
     _channelsRenderedRoomKey = '';
     _channelsLoadedAt = 0;
     _channelsLastHubRefreshAt = 0;
+    _channelsSeenNetwork = null;
+    _channelsOnlineSince = 0;
     setTimeout(function() { channelsRefreshUnread(); }, 150);
     if (typeof currentView !== 'undefined' && currentView === 'channels') {
         setTimeout(function() { channelsLoad(true); }, 150);
@@ -6038,7 +6500,9 @@ document.addEventListener('visibilitychange', function() {
 });
 
 document.addEventListener('DOMContentLoaded', function() {
-    _channelsLoadPublicConsent().catch(function() {});
-    _channelsLoadBlockedContacts().then(_channelsRenderAfterSafetyChange).catch(function() {});
+    RS.eachHostReady(function() {
+        _channelsLoadBlockedContacts().then(_channelsRenderAfterSafetyChange).catch(function() {});
+        channelsRefreshUnread();
+    });
     _channelsBindUI();
 });

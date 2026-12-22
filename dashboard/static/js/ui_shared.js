@@ -52,10 +52,11 @@
     // reopens the IME around the asynchronous command response.
     var composerFocusState = new WeakMap();
 
-    RS.composer.captureFocus = function(input) {
+    // focused: the composer had focus, when another of its fields (a title) held it.
+    RS.composer.captureFocus = function(input, focused) {
         if (!input) return;
         composerFocusState.set(input, {
-            wasFocused: document.activeElement === input,
+            wasFocused: focused === undefined ? document.activeElement === input : !!focused,
             capturedAt: Date.now()
         });
     };
@@ -123,6 +124,14 @@
         if (typeof isTauriMobile === 'function' && isTauriMobile()) return true;
         if (typeof isIOS === 'function' && isIOS()) return true;
         return typeof isAndroid === 'function' && isAndroid();
+    };
+
+    RS.composer.shouldSendOnEnter = function(event) {
+        // Native mobile keyboards retain Return even on wide tablets. The
+        // legacy touch predicate alone stops matching above 1024px.
+        return event.key === 'Enter' && !event.shiftKey && !event.isComposing &&
+            !RS.composer.usesNativeTypingDefaults() &&
+            !(typeof isMobile === 'function' && isMobile());
     };
 
     RS.composer.applyTypingPolicy = function(input) {
@@ -236,18 +245,12 @@
         if (!element || element._ratspeakKeyboardActivationBound) return;
         element._ratspeakKeyboardActivationBound = true;
         element.addEventListener('keydown', function(event) {
+            if (event.target !== element || event.defaultPrevented || event.isComposing) return;
             if (event.key !== 'Enter' && event.key !== ' ') return;
             event.preventDefault();
             element.click();
         });
     };
-
-    var transportLabels = { auto: 'AUTO', on: 'ON', off: 'OFF' };
-    var transportChoices = [
-        { label: 'AUTO', value: 'auto', hint: 'Enables only on suitable non-LoRa interfaces.' },
-        { label: 'ON', value: 'on', hint: 'Always relay packets.' },
-        { label: 'OFF', value: 'off', hint: 'Never relay packets.' }
-    ];
 
     function elementRef(elOrId) {
         return typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
@@ -261,7 +264,8 @@
         if (helpPopover) return helpPopover;
         helpPopover = document.createElement('div');
         helpPopover.id = 'rs-help-popover';
-        helpPopover.className = 'rs-help-popover';
+        // The kit tooltip, placed beside its info icon button.
+        helpPopover.className = 'ui-tooltip rs-help-popover';
         helpPopover.setAttribute('role', 'tooltip');
         helpPopover.hidden = true;
         document.body.appendChild(helpPopover);
@@ -274,16 +278,20 @@
         var gap = 8;
         var triggerRect = helpTrigger.getBoundingClientRect();
         var popoverRect = helpPopover.getBoundingClientRect();
+        var safe = safeAreaInsets();
+        var minTop = safe.top + margin;
+        var maxBottom = window.innerHeight - safe.bottom - margin;
         var left = triggerRect.left + (triggerRect.width - popoverRect.width) / 2;
-        left = Math.max(margin, Math.min(left, window.innerWidth - popoverRect.width - margin));
+        left = Math.max(safe.left + margin,
+            Math.min(left, window.innerWidth - safe.right - popoverRect.width - margin));
         var top = triggerRect.bottom + gap;
         var placement = 'below';
-        if (top + popoverRect.height > window.innerHeight - margin &&
-            triggerRect.top - gap - popoverRect.height >= margin) {
+        if (top + popoverRect.height > maxBottom &&
+            triggerRect.top - gap - popoverRect.height >= minTop) {
             top = triggerRect.top - gap - popoverRect.height;
             placement = 'above';
         }
-        top = Math.max(margin, Math.min(top, window.innerHeight - popoverRect.height - margin));
+        top = Math.max(minTop, Math.min(top, maxBottom - popoverRect.height));
         helpPopover.style.left = Math.round(left) + 'px';
         helpPopover.style.top = Math.round(top) + 'px';
         helpPopover.dataset.placement = placement;
@@ -358,74 +366,6 @@
     window.addEventListener('resize', positionHelpPopover);
     window.addEventListener('scroll', positionHelpPopover, true);
 
-    function currentNetworkType() {
-        if (navigator.connection && navigator.connection.type) return navigator.connection.type;
-        if (navigator.connection && navigator.connection.effectiveType) return navigator.connection.effectiveType;
-        return 'unknown';
-    }
-
-    RS.ui.applyTransportModePayload = function(elOrId, data, opts) {
-        opts = opts || {};
-        var mode = (data && data.mode) || 'off';
-        var badge = elementRef(elOrId);
-        if (badge) {
-            badge.textContent = transportLabels[mode] || mode.toUpperCase();
-            badge.setAttribute('data-value', mode);
-        }
-        if (opts.toastSuppressed && data && data.suppressed && typeof showToast === 'function') {
-            showToast('Transport Mode is managed by Ratspeak\u2019s shared service on this device.', 'toast-info', 5000);
-        }
-    };
-
-    RS.ui.openTransportModeChoice = function(elOrId) {
-        var badge = elementRef(elOrId);
-        if (typeof rsChoice !== 'function') return Promise.resolve(null);
-        return rsChoice({
-            title: 'Transport Mode',
-            message: 'Relay packets for other nodes on the network.',
-            choices: transportChoices
-        }).then(function(mode) {
-            if (!mode) return null;
-            var previousText = badge ? badge.textContent : '';
-            var previousValue = badge ? badge.getAttribute('data-value') : '';
-            if (badge) {
-                badge.textContent = transportLabels[mode] || mode;
-                badge.setAttribute('data-value', mode);
-            }
-            return RS.invoke('set_transport_mode', {
-                args: { mode: mode, network_type: currentNetworkType() }
-            }).then(function() {
-                return mode;
-            }).catch(function(err) {
-                if (badge) {
-                    badge.textContent = previousText || 'OFF';
-                    if (previousValue) badge.setAttribute('data-value', previousValue);
-                    else badge.removeAttribute('data-value');
-                }
-                if (typeof showToast === 'function') {
-                    showToast((err && err.message) || 'Could not update Transport Mode', 'toast-error', 8000);
-                }
-                return null;
-            });
-        });
-    };
-
-    RS.ui.bindTransportChoice = function(elOrId) {
-        var badge = elementRef(elOrId);
-        if (!badge || badge._ratspeakTransportChoiceBound) return;
-        badge._ratspeakTransportChoiceBound = true;
-        function openChoice() {
-            RS.ui.openTransportModeChoice(badge);
-        }
-        badge.addEventListener('click', openChoice);
-        badge.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                openChoice();
-            }
-        });
-    };
-
     RS.ui.openExistingSheet = function(modalId, overlayId) {
         var modal = elementRef(modalId);
         var overlay = elementRef(overlayId);
@@ -463,103 +403,6 @@
         if (typeof _releaseFocus === 'function') _releaseFocus(modal);
         modal.classList.remove('open');
         if (overlay) overlay.classList.remove('active');
-    };
-
-    function interfaceLiveStatus(ifaceName) {
-        return typeof getInterfaceLiveStatus === 'function' ? getInterfaceLiveStatus(ifaceName) : null;
-    }
-
-    function interfaceConfigEnabled(iface) {
-        if (!iface || typeof iface !== 'object') return true;
-        var enabled = iface.enabled;
-        if (enabled === undefined || enabled === null) enabled = iface.interface_enabled;
-        if (enabled === undefined || enabled === null) return true;
-        return !/^(false|no|0|off)$/i.test(String(enabled).trim());
-    }
-
-    RS.ui.createInterfaceRow = function(iface, ifaceType, opts) {
-        opts = opts || {};
-        var row = document.createElement('div');
-        row.className = 'hub-iface-row';
-        var paused = !interfaceConfigEnabled(iface);
-        if (paused) row.classList.add('is-paused');
-
-        var statusDot = document.createElement('span');
-        statusDot.className = 'hub-iface-status';
-        statusDot.dataset.ifaceName = iface.name;
-        var liveData = interfaceLiveStatus(iface.name);
-        if (paused) {
-            statusDot.classList.add('paused');
-            statusDot.title = 'Paused';
-        } else if (liveData) {
-            statusDot.classList.add(liveData.online ? 'up' : 'down');
-            statusDot.title = liveData.online ? 'Connected' : 'Disconnected';
-        } else {
-            statusDot.classList.add('unknown');
-            statusDot.title = 'Waiting for status...';
-        }
-
-        var nameSpan = document.createElement('span');
-        nameSpan.className = 'hub-iface-name';
-        nameSpan.textContent = iface.name;
-        nameSpan.title = iface.name;
-
-        var detailSpan = document.createElement('span');
-        detailSpan.className = 'hub-iface-detail';
-        detailSpan.textContent = typeof getIfaceDetailText === 'function' ? getIfaceDetailText(iface, ifaceType) : '';
-
-        row.appendChild(statusDot);
-        row.appendChild(nameSpan);
-        row.appendChild(detailSpan);
-
-        if (opts.actions !== false) {
-            var actions = document.createElement('span');
-            actions.className = 'hub-iface-actions';
-
-            if (opts.editable && typeof isEditableInterfaceType === 'function' && isEditableInterfaceType(ifaceType)) {
-                var editBtn = document.createElement('button');
-                editBtn.className = 'nr-btn-sm nr-btn-muted';
-                editBtn.textContent = 'Edit';
-                editBtn.title = ifaceType === 'rnode' ? 'Edit radio settings' : 'Edit interface';
-                editBtn.addEventListener('click', function() {
-                    if (typeof openInterfaceEditModal === 'function') {
-                        openInterfaceEditModal(ifaceType, iface.name, iface);
-                    }
-                });
-                actions.appendChild(editBtn);
-            }
-
-            if (opts.removable !== false) {
-                var isBleRnode = ifaceType === 'rnode' && (iface.port || '').indexOf('ble://') === 0;
-                var disconnectBle = !!(opts.disconnectBle && isBleRnode);
-                var removeBtn = document.createElement('button');
-                removeBtn.className = 'danger-btn-sm';
-                removeBtn.textContent = disconnectBle ? 'Disconnect' : 'Remove';
-                removeBtn.title = disconnectBle ? 'Disconnect this device' : 'Remove this interface';
-                removeBtn.addEventListener('click', function() {
-                    var msg = disconnectBle ? 'Disconnect BLE LoRa radio "' + iface.name + '"?' : 'Remove "' + iface.name + '"?';
-                    var confirmText = disconnectBle ? 'Disconnect' : 'Remove';
-                    if (typeof rsConfirm !== 'function') return;
-                    rsConfirm({ message: msg, danger: true, confirmText: confirmText }).then(function(ok) {
-                        if (!ok) return;
-                        if (disconnectBle) {
-                            RS.invoke('disconnect_ble_rnode', { name: iface.name }).catch(function(err) {
-                                if (typeof showToast === 'function') {
-                                    showToast((err && err.message) || 'Could not disconnect the Bluetooth LoRa radio', 'toast-error', 8000);
-                                }
-                            });
-                        } else if (typeof removeHubInterface === 'function') {
-                            removeHubInterface(ifaceType, iface.name);
-                        }
-                    });
-                });
-                actions.appendChild(removeBtn);
-            }
-
-            row.appendChild(actions);
-        }
-
-        return row;
     };
 
     RS.ui.openActionMenu = function(trigger, items, opts) {

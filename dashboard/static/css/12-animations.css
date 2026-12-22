@@ -22,7 +22,6 @@
     0%, 100% { opacity: 0.4; }
     50% { opacity: 1; }
 }
-.conn-loading-pulse { animation: loadingPulse 1.5s ease-in-out infinite; }
 
 @keyframes pulse-flow {
     0%, 100% { opacity: 0.4; }
@@ -38,7 +37,6 @@
     50% { opacity: 1; }
 }
 
-.msg-highlight { animation: msg-flash 1.5s ease-out; }
 @keyframes msg-flash {
     0%, 30% { background: var(--accent-bg); }
     100% { background: transparent; }
@@ -168,11 +166,22 @@
 .view.slide-in-left   { animation: slideInLeft 280ms cubic-bezier(0.2, 0, 0, 1) forwards; }
 .view.slide-out-right { animation: slideOutRight 280ms cubic-bezier(0.2, 0, 0, 1) forwards; }
 
+/* Back swipe (RS.gestures.attachBackSwipe): the page follows the finger over the page beneath,
+   which the gesture places over the same box, under a dim that fades as it is revealed. */
+.rs-pop-top { will-change: transform; box-shadow: -2px 0 16px rgba(0, 0, 0, 0.12); pointer-events: none; }
+.rs-pop-under { display: block !important; z-index: 0; margin: 0; pointer-events: none; will-change: transform; }
+.ui-pane.rs-pop-under { display: flex !important; }
+.view.rs-pop-top, .view.rs-pop-under { background-color: var(--surface-page); }
+.rs-pop-dim { position: absolute; z-index: 1; background: #000; opacity: 0; pointer-events: none; will-change: opacity; }
+/* The swipe owns the touch: nothing it started on stays pressed. */
+.rs-pop-top { --row-press: transparent; --surface-row-active: transparent; }
+.rs-pop-top .ui-btn:active { background: var(--b-bg); }
+.rs-pop-top .ui-icon-btn:active:not([aria-expanded="true"]):not([aria-pressed="true"]) { background: transparent; }
+.rs-pop-top :is(.nr-btn, .danger-btn):active { transform: none; }
+
 /* Parent transform breaks position:fixed; hide FABs during view transitions. */
 .view.entering .view-fab,
-.view.exiting .view-fab,
-.view.entering .fab-speed-dial,
-.view.exiting .fab-speed-dial { opacity: 0; }
+.view.exiting .view-fab{ opacity: 0; }
 
 .ripple-host {
     position: relative;
@@ -180,7 +189,7 @@
     -webkit-tap-highlight-color: transparent;
 }
 
-.bottom-bar-item.ripple-host {
+.ui-tab.ripple-host {
     border-radius: var(--radius-xl);
 }
 
@@ -198,11 +207,6 @@
         transform: scale(2.5);
         opacity: 0;
     }
-}
-
-@keyframes turnPulseSubtle {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.7; }
 }
 
 .hold-ring {
@@ -248,7 +252,7 @@
     transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), filter 0.18s ease;
 }
 
-.bottom-bar-item.announcing {
+.ui-tab.announcing {
     color: var(--accent);
     transition: color 1.5s ease-out;
 }
@@ -300,7 +304,7 @@
 }
 
 /* Tight (~450ms) so it doesn't compete with the simultaneous toast. */
-.bottom-bar.announce-rejected {
+.shell-tabbar.announce-rejected {
     animation: barHeadShake 0.45s cubic-bezier(0.36, 0.07, 0.19, 0.97);
 }
 @keyframes barHeadShake {
@@ -313,11 +317,11 @@
 .first-run-hint {
     position: fixed;
     z-index: var(--z-bottom-sheet);
-    left: 50%;
-    bottom: calc(62px + var(--sab) + 20px);
+    left: calc(50% + (var(--sal) - var(--sar)) / 2);
+    bottom: calc(var(--tabbar-h) + var(--sab) + 20px);
     transform: translateX(-50%) translateY(8px) scale(0.96);
     transform-origin: center bottom;
-    max-width: calc(100vw - 32px);
+    max-width: calc(100vw - 32px - var(--sal) - var(--sar));
     min-height: 48px;
     background: var(--surface-sheet);
     backdrop-filter: blur(22px) saturate(1.25);
@@ -401,7 +405,6 @@
 
     /* Keep essential state indicators animated for status visibility. */
     .dot.green,
-    .conn-loading-pulse,
     .loading-spinner,
     .ptr-spinner {
         animation-duration: 2s !important;
@@ -427,3 +430,8 @@
         transform: none !important;
     }
 }
+
+/* A hidden desktop window draws nothing: every animation waits until it shows (RS.windowShown). */
+html[data-window-hidden] *,
+html[data-window-hidden] *::before,
+html[data-window-hidden] *::after { animation-play-state: paused !important; }

@@ -33,7 +33,7 @@ function ratspeakSupportsFeaturesFor(recordOrHash) {
 
 function ratspeakNameBadgeHtml(recordOrHash) {
     if (!ratspeakSupportsFeaturesFor(recordOrHash)) return '';
-    return '<span class="ratspeak-name-badge" title="Ratspeak user" aria-label="Ratspeak user">&#9733;</span>';
+    return RS.kit.mark();
 }
 
 function ratspeakProfileStatusText(recordOrHash) {
@@ -52,8 +52,9 @@ function ratspeakDisplayNameHtml(displayName, recordOrHash) {
 
 // PeersCache: single source of truth for peer rows on the JS side.
 // Loaded once from `api_get_peers_snapshot`, updated by `peer_updated` /
-// `peer_removed` events. Status tier is computed from `last_seen` alone —
-// path_table presence informs route info but never the status dot.
+// `peer_removed` / `peers_removed` events. Status tier is computed from
+// `last_seen` alone — path_table presence informs route info but never the
+// status dot.
 // Tiers: reachable <2h, stale <1d, offline <7d, then culled. `unreachable`
 // is a contact-only sentinel for rows where last_seen is null.
 var PeersCache = (function() {
@@ -69,6 +70,7 @@ var PeersCache = (function() {
     var _subs = [];
     var _initialized = false;
     var _initPromise = null;
+    var _loadFailed = false;
     var _retierTimer = null;
     // Product preference, default-on until the durable app-settings payload
     // arrives. This is presentation filtering only; it never creates an RNS
@@ -76,11 +78,19 @@ var PeersCache = (function() {
     var _hideKnownSpamPeers = true;
 
     // Memoized enriched() output; invalidated on cache mutation or when the
-    // path_table reference changes. Avoids O(n) realloc on every render.
+    // path_index reference changes. Avoids O(n) realloc on every render.
     var _enrichedCache = null;
-    var _enrichedPathTable = null;
     var _enrichedPathIndex = null;
     var _visibilityContextCache = null;
+
+    // Every route, kept from `path_index_delta` events and the
+    // `get_path_index` read; `network_reach` carries only its revision. The
+    // host sends deltas only while this window is visible, so a hidden window
+    // goes stale and reads again once shown.
+    var _pathIndex = Object.create(null);
+    var _pathIndexRevision = null;
+    var _pathIndexSync = null;
+    var _pathIndexStale = true;
 
     function _peerNoiseNameKind(displayName) {
         if (typeof displayName !== 'string') return false;
@@ -170,6 +180,96 @@ var PeersCache = (function() {
         return _hideKnownSpamPeers;
     }
 
+    function _windowVisible() {
+        return typeof document === 'undefined' || !document.hidden;
+    }
+
+    function _resyncPathIndex() {
+        if (_pathIndexSync) return _pathIndexSync;
+        if (!_windowVisible()) return Promise.resolve();
+        _pathIndexStale = false;
+        _pathIndexSync = RS.invoke('get_path_index').then(function(snapshot) {
+            _pathIndexSync = null;
+            if (!snapshot || typeof snapshot !== 'object') {
+                _pathIndexStale = true;
+                return;
+            }
+            var entries = (snapshot.entries && typeof snapshot.entries === 'object') ? snapshot.entries : {};
+            var index = Object.create(null);
+            for (var h in entries) {
+                if (Object.prototype.hasOwnProperty.call(entries, h)) index[h] = entries[h];
+            }
+            _pathIndex = index;
+            _pathIndexRevision = snapshot.revision;
+            _notify();
+        }, function() {
+            _pathIndexSync = null;
+            _pathIndexStale = true;
+        });
+        return _pathIndexSync;
+    }
+
+    function _pathIndexWentStale() {
+        _pathIndexStale = true;
+        _resyncPathIndex();
+    }
+
+    // On attach, a host resync, or an identity change.
+    function refreshPathIndex() {
+        _pathIndexWentStale();
+        return _pathIndexSync || Promise.resolve();
+    }
+
+    // A delta applies only on top of the revision it was made from.
+    function applyPathIndexDelta(delta) {
+        if (!delta || typeof delta !== 'object') return;
+        if (_pathIndexSync || delta.base !== _pathIndexRevision) {
+            _pathIndexWentStale();
+            return;
+        }
+        var upsert = (delta.upsert && typeof delta.upsert === 'object') ? delta.upsert : {};
+        for (var h in upsert) {
+            if (Object.prototype.hasOwnProperty.call(upsert, h)) _pathIndex[h] = upsert[h];
+        }
+        var remove = Array.isArray(delta.remove) ? delta.remove : [];
+        for (var i = 0; i < remove.length; i++) delete _pathIndex[remove[i]];
+        _pathIndexRevision = delta.revision;
+        _notify();
+    }
+
+    function syncPathIndex(revision) {
+        if (typeof revision !== 'number' || revision === _pathIndexRevision) return;
+        _pathIndexWentStale();
+    }
+
+    function clearPathIndex() {
+        _pathIndex = Object.create(null);
+        _pathIndexRevision = null;
+        _pathIndexStale = true;
+        _notify();
+    }
+
+    if (typeof document !== 'undefined' && document.addEventListener) {
+        document.addEventListener('visibilitychange', function() {
+            if (_pathIndexStale && _windowVisible()) _resyncPathIndex();
+        });
+    }
+
+    // Presence ages with time alone: a hidden window re-tiers once it shows again.
+    var _retierPending = false;
+    function _retier() {
+        if (window.RS && typeof RS.windowShown === 'function' && !RS.windowShown()) {
+            _retierPending = true;
+            return;
+        }
+        _notify();
+    }
+    window.addEventListener('rs-window-shown', function() {
+        if (!_retierPending) return;
+        _retierPending = false;
+        _notify();
+    });
+
     function _notify() {
         _enrichedCache = null;
         _visibilityContextCache = null;
@@ -193,6 +293,18 @@ var PeersCache = (function() {
             last_interface: typeof r.last_interface === 'string' ? r.last_interface : '',
             services: services,
             supports_ratspeak: services.indexOf('ratspeak.client') !== -1,
+            signal: _normalizeSignal(r.signal),
+        };
+    }
+
+    // The last direct radio packet's reading, as the runtime measured it; null when there is none.
+    function _normalizeSignal(signal) {
+        if (!signal || typeof signal !== 'object' || typeof signal.rssi !== 'number' || !isFinite(signal.rssi)) return null;
+        return {
+            rssi: signal.rssi,
+            snr: typeof signal.snr === 'number' && isFinite(signal.snr) ? signal.snr : null,
+            at: typeof signal.at === 'number' ? signal.at : null,
+            interface: typeof signal.interface === 'string' ? signal.interface : '',
         };
     }
 
@@ -213,14 +325,17 @@ var PeersCache = (function() {
                 }
                 _cache = fresh;
                 _initialized = true;
+                _loadFailed = false;
                 if (!_retierTimer) {
-                    _retierTimer = setInterval(_notify, RETIER_INTERVAL_MS);
+                    _retierTimer = setInterval(_retier, RETIER_INTERVAL_MS);
                 }
                 _notify();
             })
             .catch(function(e) {
                 window.RS.diag('error', '[PeersCache] init failed:', e);
                 _initPromise = null; // allow retry
+                _loadFailed = !_initialized;
+                _notify();
                 throw e;
             });
         return _initPromise;
@@ -249,6 +364,7 @@ var PeersCache = (function() {
                 existing.services = n.services;
                 existing.supports_ratspeak = n.supports_ratspeak;
             }
+            if (payload.signal !== undefined) existing.signal = n.signal;
         } else {
             _cache[n.hash] = n;
         }
@@ -271,11 +387,19 @@ var PeersCache = (function() {
     }
 
     function applyRemoved(hash) {
-        if (!hash) return;
-        if (_cache[hash]) {
-            delete _cache[hash];
-            _notify();
+        applyRemovedBatch([hash]);
+    }
+
+    function applyRemovedBatch(hashes) {
+        if (!Array.isArray(hashes)) return;
+        var any = false;
+        for (var i = 0; i < hashes.length; i++) {
+            if (hashes[i] && _cache[hashes[i]]) {
+                delete _cache[hashes[i]];
+                any = true;
+            }
         }
+        if (any) _notify();
     }
 
     function replace(rows) {
@@ -289,8 +413,9 @@ var PeersCache = (function() {
         _cache = fresh;
         _initialized = true;
         _initPromise = null;
+        _loadFailed = false;
         if (!_retierTimer) {
-            _retierTimer = setInterval(_notify, RETIER_INTERVAL_MS);
+            _retierTimer = setInterval(_retier, RETIER_INTERVAL_MS);
         }
         _notify();
     }
@@ -301,6 +426,9 @@ var PeersCache = (function() {
         _cache = Object.create(null);
         _initialized = false;
         _initPromise = null;
+        _pathIndex = Object.create(null);
+        _pathIndexRevision = null;
+        _pathIndexStale = true;
         _notify();
     }
 
@@ -352,12 +480,13 @@ var PeersCache = (function() {
         return 'offline';
     }
 
+    // One ladder for captions, presence, and headers: Active, Seen recently, then the heard sentence.
     function computeActivity(entry, nowSecs) {
-        if (entry.last_seen == null) return { tier: 'never', label: 'Never seen' };
+        if (entry.last_seen == null) return { tier: 'never', label: 'Not heard yet' };
         var age = Math.max(0, nowSecs - entry.last_seen);
-        if (age < STALE_AFTER_SECS) return { tier: 'recent', label: 'Last heard recently' };
-        if (age < OFFLINE_AFTER_SECS) return { tier: 'today', label: 'Last heard today' };
-        return { tier: 'older', label: 'Last heard ' + prettyTime(age) + ' ago' };
+        if (age < STALE_AFTER_SECS) return { tier: 'recent', label: 'Active' };
+        if (age < OFFLINE_AFTER_SECS) return { tier: 'today', label: 'Seen recently' };
+        return { tier: 'older', label: RS.kit.time.lastHeard(entry.last_seen) };
     }
 
     function computeRoute(pi) {
@@ -379,6 +508,7 @@ var PeersCache = (function() {
             via: pi ? (pi.via || null) : null,
             iface: pi ? (pi.interface || null) : null,
             path_age: (pi && pi.timestamp) ? (nowSecs - pi.timestamp) : null,
+            path_updated: (pi && pi.timestamp) ? pi.timestamp : null,
             in_path: !!pi,
             route_state: route.state,
             route_label: route.label,
@@ -393,23 +523,30 @@ var PeersCache = (function() {
 
     function isInitialized() { return _initialized; }
 
+    // The snapshot never arrived, so an empty list means "didn't load", not "no peers".
+    function loadFailed() { return _loadFailed; }
+
     // Conversation history is durable relationship evidence but is owned by
     // the messaging cache. Invalidate visibility when that cache changes.
     function visibilityContextChanged() {
         _notify();
     }
 
-    // Cache rows overlaid with the live path index. `path_table` is capped for
-    // render cost; `path_index` stays compact but covers the full route set.
-    // Same row shape as connections.js/lxmf.js/health.js expect.
+    // Most recently heard first, then the freshest path; Peers and Home share it.
+    function compareByLastSeen(a, b) {
+        var lsa = a.last_seen != null ? a.last_seen : -Infinity;
+        var lsb = b.last_seen != null ? b.last_seen : -Infinity;
+        if (lsa !== lsb) return lsb - lsa;
+        var ta = a.path_age != null ? a.path_age : 999999;
+        var tb = b.path_age != null ? b.path_age : 999999;
+        return ta - tb;
+    }
+
+    // Cache rows overlaid with the path index, which covers the full route set
+    // once read. Same row shape as lxmf.js/health.js expect.
     function enriched() {
-        var pathIndex = (typeof lastStats !== 'undefined' && lastStats && lastStats.path_index && typeof lastStats.path_index === 'object')
-            ? lastStats.path_index
-            : null;
-        var pathTable = (typeof lastStats !== 'undefined' && lastStats && Array.isArray(lastStats.path_table))
-            ? lastStats.path_table
-            : null;
-        if (_enrichedCache && _enrichedPathTable === pathTable && _enrichedPathIndex === pathIndex) {
+        var pathIndex = _pathIndexRevision !== null ? _pathIndex : null;
+        if (_enrichedCache && _enrichedPathIndex === pathIndex) {
             return _enrichedCache;
         }
         var entries = getAll();
@@ -418,11 +555,6 @@ var PeersCache = (function() {
         if (pathIndex) {
             for (var h in pathIndex) {
                 if (Object.prototype.hasOwnProperty.call(pathIndex, h)) pathLookup[h] = pathIndex[h];
-            }
-        } else if (pathTable) {
-            for (var i = 0; i < pathTable.length; i++) {
-                var p = pathTable[i];
-                if (p && p.hash) pathLookup[p.hash] = p;
             }
         }
         var out = new Array(entries.length);
@@ -456,11 +588,13 @@ var PeersCache = (function() {
                 last_seen: entry.last_seen,
                 first_seen: entry.first_seen,
                 last_interface: entry.last_interface || '',
+                signal: entry.signal || null,
                 hops: hops,
                 via: pi ? (pi.via || null) : null,
                 iface: iface,
                 iface_is_live: !!liveIface,
                 path_age: pathAge,
+                path_updated: primaryInfo.path_updated,
                 in_path: !!pi,
                 route_hash: primaryInfo.hash,
                 route_service: primaryInfo.service,
@@ -488,7 +622,6 @@ var PeersCache = (function() {
             };
         }
         _enrichedCache = out;
-        _enrichedPathTable = pathTable;
         _enrichedPathIndex = pathIndex;
         return out;
     }
@@ -498,6 +631,7 @@ var PeersCache = (function() {
         applyUpdated: applyUpdated,
         applyBatch: applyBatch,
         applyRemoved: applyRemoved,
+        applyRemovedBatch: applyRemovedBatch,
         replace: replace,
         clear: clear,
         get: get,
@@ -511,6 +645,12 @@ var PeersCache = (function() {
         hideKnownSpamPeersEnabled: hideKnownSpamPeersEnabled,
         visibilityContextChanged: visibilityContextChanged,
         enriched: enriched,
+        applyPathIndexDelta: applyPathIndexDelta,
+        syncPathIndex: syncPathIndex,
+        refreshPathIndex: refreshPathIndex,
+        clearPathIndex: clearPathIndex,
+        compareByLastSeen: compareByLastSeen,
         isInitialized: isInitialized,
+        loadFailed: loadFailed,
     };
 })();

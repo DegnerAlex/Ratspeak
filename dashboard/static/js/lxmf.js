@@ -1,16 +1,62 @@
+// Outbound message states by phase, the same table as ratspeak-common's
+// OutboundState. 'progress' steps come with transfer progress and are never stored.
+var LXMF_OUTBOUND_STATES = {
+    sending: 'flight',
+    routing: 'flight',
+    propagating: 'flight',
+    link_establishing: 'flight',
+    sending_via_link: 'flight',
+    reusing_direct_link: 'flight',
+    reusing_backchannel: 'flight',
+    sent: 'flight',
+    delivered: 'done',
+    propagated: 'done',
+    failed: 'ended',
+    cancelled: 'ended',
+    rejected: 'done',
+    timeout: 'ended',
+    paper: 'done',
+    waiting: 'waiting',
+    resource_link_ready: 'progress',
+    resource_advertised: 'progress',
+    resource_transferring: 'progress',
+    resource_waiting_for_proof: 'progress'
+};
+
+function _isTerminalMessageState(state) {
+    var phase = LXMF_OUTBOUND_STATES[state];
+    return phase === 'done' || phase === 'ended';
+}
+
+function _isUnsettledMessageState(state) {
+    var phase = LXMF_OUTBOUND_STATES[state];
+    return phase === 'flight' || phase === 'progress';
+}
+
+// A step that shows a message on its way; the send itself sets `sending`.
+function _isInFlightStep(step) {
+    return step !== 'sending' && _isUnsettledMessageState(step);
+}
+
 var lxmfIdentity = null;
 var lxmfContacts = [];
 var lxmfConversations = [];
 var lxmfActiveContact = null;
+// FIELD_THREAD hex of the open conversation with lxmfActiveContact; '' is Main.
+var lxmfActiveThread = '';
+// get_conversation's `threads` payload for lxmfActiveContact: { items, next_number }.
+var lxmfActiveThreads = null;
 var _conversationEpoch = 0;
 var _conversationIdentityGeneration = 0;
+// Advanced by a bulk messages delete; a read from before it is dropped.
+var _messagesClearedCount = 0;
 var lxmfConversation = [];
 var lxmfPendingFile = null;
-var contactIdentityStatus = {};
 var _ghostConversationHash = null;
 var _replyTarget = null;
 var _msgReactions = {};
 var _lxmfDrafts = {};
+var _lxmfTitleDrafts = {};
 var _conversationCache = {};
 var _conversationCacheSizes = {};
 var _conversationCacheBytes = 0;
@@ -28,14 +74,18 @@ var _imageHydrationActive = 0;
 var _imageHydrationMax = 3;
 var _imageHydrationObserver = null;
 var _imageCacheIdentityHash = null;
-var _lxmfMessageScrollStates = new WeakMap();
 var _messageLongPressDetachFns = [];
 var _pendingAttachmentToken = 0;
+var _attachmentRetirement = Promise.resolve();
 var _pendingLxmfCancelByClientId = {};
 var _deferredConversationRenderOptions = null;
 var _deferredConversationRenderOwnerHash = null;
 var _deferredConversationRenderGeneration = 0;
 var _deferredConversationRenderRelease = null;
+// The first unread message when the open conversation was opened: { key, count, firstId, placed }.
+var _unreadMarker = null;
+// Inbound messages that arrived below the reader while they read history.
+var _jumpNewIds = [];
 var lxmfLimits = {
     max_attachment_bytes: 128000000,
     max_message_bytes: 134217727,
@@ -43,10 +93,33 @@ var lxmfLimits = {
     image_size_prompt_bytes: 1000000,
     default_propagation_limit_kb: 256,
     propagation_transfer_limit_kb: null,
+    prepares_images: true,
 };
 
 function _canonicalConversationHash(value) {
     return String(value == null ? '' : value).trim().toLowerCase();
+}
+
+function _canonicalConversationThread(value) {
+    return String(value == null ? '' : value).trim().toLowerCase();
+}
+
+// Cache/draft key of one conversation; Main keeps the bare contact hash.
+function _conversationKey(hash, thread) {
+    hash = _canonicalConversationHash(hash);
+    thread = _canonicalConversationThread(thread);
+    return thread ? hash + '~' + thread : hash;
+}
+
+function _activeConversationKey() {
+    return lxmfActiveContact ? _conversationKey(lxmfActiveContact, lxmfActiveThread) : '';
+}
+
+// `thread` undefined means the open conversation for the open contact, else Main.
+function _resolveConversationThread(hash, thread) {
+    if (thread !== undefined && thread !== null) return _canonicalConversationThread(thread);
+    return _canonicalConversationHash(hash) === _canonicalConversationHash(lxmfActiveContact)
+        ? lxmfActiveThread : '';
 }
 
 function _lxmfAttentionForeground() {
@@ -59,11 +132,12 @@ function _lxmfAttentionForeground() {
     return typeof document === 'undefined' || !document.hidden;
 }
 
-function _isConversationActivelyVisible(hash) {
+function _isConversationActivelyVisible(hash, thread) {
     if (!_lxmfAttentionForeground()) return false;
     if (typeof currentView !== 'undefined' && currentView !== 'message') return false;
     return !!hash &&
-        _canonicalConversationHash(hash) === _canonicalConversationHash(lxmfActiveContact);
+        _canonicalConversationHash(hash) === _canonicalConversationHash(lxmfActiveContact) &&
+        _resolveConversationThread(hash, thread) === lxmfActiveThread;
 }
 
 function _notifyConversationOwnerChanged(hash, reason) {
@@ -75,6 +149,7 @@ function _notifyConversationOwnerChanged(hash, reason) {
 function _conversationOwnerSnapshot() {
     return {
         hash: _canonicalConversationHash(lxmfActiveContact),
+        thread: lxmfActiveContact ? lxmfActiveThread : '',
         epoch: _conversationEpoch,
         identityGeneration: _conversationIdentityGeneration,
     };
@@ -83,6 +158,7 @@ function _conversationOwnerSnapshot() {
 function _conversationOwnerIsCurrent(owner) {
     return !!owner &&
         _canonicalConversationHash(owner.hash) === _canonicalConversationHash(lxmfActiveContact) &&
+        _canonicalConversationThread(owner.thread) === lxmfActiveThread &&
         owner.epoch === _conversationEpoch &&
         owner.identityGeneration === _conversationIdentityGeneration;
 }
@@ -91,15 +167,20 @@ function _conversationOwnerIdentityIsCurrent(owner) {
     return !!owner && owner.identityGeneration === _conversationIdentityGeneration;
 }
 
-function _activateConversation(hash, reason) {
+// `thread` undefined keeps the open conversation when the contact is unchanged,
+// else opens Main.
+function _activateConversation(hash, reason, thread) {
     var next = _canonicalConversationHash(hash);
     var current = _canonicalConversationHash(lxmfActiveContact);
-    if (next === current) {
+    var nextThread = next ? _resolveConversationThread(next, thread) : '';
+    if (next === current && nextThread === lxmfActiveThread) {
         lxmfActiveContact = next || null;
         return _conversationOwnerSnapshot();
     }
     _conversationEpoch += 1;
+    if (next !== current) lxmfActiveThreads = null;
     lxmfActiveContact = next || null;
+    lxmfActiveThread = nextThread;
     _notifyConversationOwnerChanged(next, reason || 'navigation');
     return _conversationOwnerSnapshot();
 }
@@ -108,12 +189,16 @@ function _resetConversationSession(reason) {
     _conversationIdentityGeneration += 1;
     _conversationEpoch += 1;
     lxmfActiveContact = null;
+    lxmfActiveThread = '';
+    lxmfActiveThreads = null;
+    if (RS.messageSearch) RS.messageSearch.reset();
     _notifyConversationOwnerChanged(null, reason || 'identity_replaced');
 }
 
 window.RS = window.RS || {};
 RS.conversationOwner = {
     canonicalHash: _canonicalConversationHash,
+    key: _conversationKey,
     snapshot: _conversationOwnerSnapshot,
     isCurrent: _conversationOwnerIsCurrent,
     isIdentityCurrent: _conversationOwnerIdentityIsCurrent,
@@ -135,13 +220,21 @@ var lxstVoiceState = {
     audioRunning: false,
     audioMicrophone: false,
     audioSpeaker: false,
+    // iOS: what this window's device last said of the call's microphone ({ link, available }).
+    deviceMicrophone: null,
     microphoneMuted: false,
     speakerphone: false,
+    // The call's route as the shell takes it: earpiece (a headset wins), speaker, receiver, or an output's id.
+    audioRoute: 'earpiece',
+    // The shell's outputs ({ outputs: [{ id, kind, name }], current }), or null where it lists none.
+    audioOutputs: null,
     lastAudioWarningKey: null,
     lastDialHash: null,
     lastError: null,
     establishedAtMs: null,
-    establishedLinkId: null
+    establishedLinkId: null,
+    // The call the controls above belong to (`_voiceCallKey`).
+    controlsKey: ''
 };
 var _voiceElapsedTimer = null;
 var _voiceRingtoneTimeoutInFlight = false;
@@ -155,38 +248,17 @@ var _voiceAnswerToken = 0;
 
 function _voiceStatusLabel(status) {
     switch (status) {
-        case 'calling': return 'Calling';
-        case 'available': return 'Calling';
-        case 'ringing': return 'Ringing';
-        case 'answering': return 'Answering';
-        case 'connecting': return 'Connecting';
-        case 'ending': return 'Ending call';
-        case 'established': return 'In call';
+        case 'calling': return 'Calling…';
+        case 'available': return 'Calling…';
+        case 'ringing': return 'Ringing…';
+        case 'answering': return 'Connecting…';
+        case 'connecting': return 'Connecting…';
+        case 'ending': return 'Ending…';
+        case 'established': return 'Connected';
         case 'busy': return 'Busy';
-        case 'rejected': return 'Rejected';
-        default: return status ? String(status) : 'Call';
+        case 'rejected': return 'Declined';
+        default: return 'Call';
     }
-}
-
-function _voiceIcon(name, size) {
-    var dim = size || 18;
-    var attrs = 'width="' + dim + '" height="' + dim + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
-    if (name === 'phone-off') {
-        return '<svg ' + attrs + '><path d="M10.1 13.9a16 16 0 0 0 4.21 2.01l1.21-1.2a2 2 0 0 1 2.11-.45c.85.3 1.74.51 2.65.63A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.2 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.91.33 1.8.63 2.65"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
-    }
-    if (name === 'phone-incoming') {
-        return '<svg ' + attrs + '><polyline points="16 2 16 8 22 8"/><line x1="22" y1="2" x2="16" y2="8"/><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.2 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.91.33 1.8.63 2.65a2 2 0 0 1-.45 2.11L8.09 9.69a16 16 0 0 0 6.22 6.22l1.21-1.2a2 2 0 0 1 2.11-.45c.85.3 1.74.51 2.65.63A2 2 0 0 1 22 16.92z"/></svg>';
-    }
-    if (name === 'mic') {
-        return '<svg ' + attrs + '><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>';
-    }
-    if (name === 'speaker') {
-        return '<svg ' + attrs + '><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/></svg>';
-    }
-    if (name === 'speaker-on') {
-        return '<svg ' + attrs + '><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
-    }
-    return '<svg ' + attrs + '><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.2 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.91.33 1.8.63 2.65a2 2 0 0 1-.45 2.11L8.09 9.69a16 16 0 0 0 6.22 6.22l1.21-1.2a2 2 0 0 1 2.11-.45c.85.3 1.74.51 2.65.63A2 2 0 0 1 22 16.92z"/></svg>';
 }
 
 function _voicePrimaryActionLabel(hash) {
@@ -201,9 +273,7 @@ function _voicePrimaryActionLabel(hash) {
 }
 
 function _voicePrimaryActionIcon(hash) {
-    if (_voiceIncomingMatchesContact(hash)) return _voiceIcon('phone-incoming', 18);
-    if (_voiceActiveMatchesContact(hash)) return _voiceIcon('phone', 18);
-    return _voiceIcon('phone', 18);
+    return RS.kit.icon(_voiceIncomingMatchesContact(hash) ? 'phone-incoming' : 'phone');
 }
 
 function _voiceRunPrimaryAction(hash) {
@@ -226,7 +296,7 @@ function _voiceActionState(hash) {
         disabled: busyElsewhere,
         danger: activeMatches || (incomingMatches && lxstVoiceState.incoming.status !== 'ringing'),
         label: busyElsewhere ? 'Call in Progress' : _voicePrimaryActionLabel(hash),
-        icon: busyElsewhere ? _voiceIcon('phone', 18) : _voicePrimaryActionIcon(hash)
+        icon: busyElsewhere ? RS.kit.icon('phone') : _voicePrimaryActionIcon(hash)
     };
 }
 
@@ -259,92 +329,146 @@ function wireVoiceActionButton(id, beforeAction) {
     });
 }
 
+// The host records, and this window's device (iOS) has not said its microphone is missing.
+function _voiceHasMicrophone() {
+    if (!lxstVoiceState.audioMicrophone) return false;
+    var said = lxstVoiceState.deviceMicrophone;
+    var active = lxstVoiceState.active;
+    return !(said && said.available === false && (!said.link || !active || said.link === active.link_id));
+}
+
+// A live call recording nothing: its audio runs without the microphone, or the device said so.
+function _voiceMicrophoneMissing() {
+    var active = lxstVoiceState.active;
+    if (!active || active.status !== 'established') return false;
+    var said = lxstVoiceState.deviceMicrophone;
+    if (said && said.available === false && (!said.link || said.link === active.link_id)) return true;
+    return lxstVoiceState.audioRunning && !lxstVoiceState.audioMicrophone;
+}
+
 function _voiceAudioIssueLabel() {
     var active = lxstVoiceState.active;
     if (!active || active.status !== 'established') return '';
     if (lxstVoiceState.audioRunning) {
-        if (lxstVoiceState.audioMicrophone && lxstVoiceState.audioSpeaker) return '';
-        if (!lxstVoiceState.audioMicrophone && lxstVoiceState.audioSpeaker) return 'no microphone';
-        if (lxstVoiceState.audioMicrophone && !lxstVoiceState.audioSpeaker) return 'no speaker';
-        return 'no audio';
+        var mic = _voiceHasMicrophone();
+        if (mic && lxstVoiceState.audioSpeaker) return _voiceVolumeLow() ? 'Volume low' : '';
+        if (!mic && lxstVoiceState.audioSpeaker) return 'No microphone';
+        return 'No sound';
     }
-    if (lxstVoiceState.lastAudioWarningKey) return 'no audio';
+    if (lxstVoiceState.lastAudioWarningKey) return 'No sound';
     if (lxstVoiceState.lastError && String(lxstVoiceState.lastError).indexOf('Failed to start LXST audio') !== -1) {
-        return 'no audio';
+        return 'No sound';
     }
     return '';
 }
 
+// iOS keeps a volume per output, so a call moved to the speaker can play at its lowest step, unheard.
+var VOICE_VOLUME_LOW = 10;
+function _voiceVolumeLow() {
+    var data = lxstVoiceState.audioOutputs;
+    return !!data && typeof data.volume === 'number' && data.volume <= VOICE_VOLUME_LOW;
+}
+
 function _voiceElapsedLabel() {
     var active = lxstVoiceState.active;
-    if (!active || active.status !== 'established' || !lxstVoiceState.establishedAtMs) return '';
+    if (!active || active.status !== 'established') return '';
+    return _voiceDurationLabel();
+}
+
+// Since the call connected, also while it ends.
+function _voiceDurationLabel() {
+    if (!lxstVoiceState.establishedAtMs) return '';
     var elapsed = Math.max(1, Math.floor((Date.now() - lxstVoiceState.establishedAtMs) / 1000) + 1);
     var minutes = Math.floor(elapsed / 60);
     var seconds = elapsed % 60;
     return minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
 }
 
-function _voiceActiveStatusLabel(active) {
-    var status = _voiceStatusLabel(active.status);
-    var elapsed = _voiceElapsedLabel();
-    if (elapsed) status += ' - ' + elapsed;
-    return status;
+// The call's one status line: the timer (with an audio problem after it) once connected, else the step.
+function _voiceCallStatusLine(active) {
+    if (active.status !== 'established') return _voiceStatusLabel(active.status);
+    var issue = _voiceAudioIssueLabel();
+    var time = _voiceElapsedLabel() || 'Connected';
+    return issue ? time + ' · ' + issue : time;
 }
 
-function _voiceGlobalStatusLabel(active) {
-    if (!active) return '';
-    var audioIssue = _voiceAudioIssueLabel();
-    if (audioIssue) return audioIssue;
-    if (active.status === 'established') {
-        var elapsed = _voiceElapsedLabel();
-        return 'Active call' + (elapsed ? ' - ' + elapsed : '');
-    }
-    return _voiceStatusLabel(active.status);
+// Android lists outputs on request only, so a call re-reads them every few seconds.
+var _voiceTicks = 0;
+function _voiceTick() {
+    if (window.RatspeakAndroid && ++_voiceTicks % 3 === 0) _voiceRefreshOutputs();
+    renderVoiceUi();
 }
 
 function _voiceSyncElapsedTimer() {
     var active = lxstVoiceState.active;
     var shouldRun = !!(active && active.status === 'established' && lxstVoiceState.establishedAtMs);
     if (shouldRun && !_voiceElapsedTimer) {
-        _voiceElapsedTimer = setInterval(renderVoiceUi, 1000);
+        _voiceElapsedTimer = setInterval(_voiceTick, 1000);
     } else if (!shouldRun && _voiceElapsedTimer) {
         clearInterval(_voiceElapsedTimer);
         _voiceElapsedTimer = null;
     }
 }
 
+// A tapped mute stands until the host answers that tap: a word sent before it never undoes it.
+var _voiceMuteIntent = null;
+function _voiceAdoptMuted(muted) {
+    if (_voiceMuteIntent && _voiceMuteIntent.muted !== muted) return;
+    lxstVoiceState.microphoneMuted = muted;
+}
+
 function _voiceResetCallControls() {
+    _voiceStopTalk();
+    _voiceMuteIntent = null;
     _voiceSpeakerRestartToken++;
     lxstVoiceState.microphoneMuted = false;
     lxstVoiceState.speakerphone = false;
+    lxstVoiceState.audioRoute = 'earpiece';
+    _voiceIosRouteChoice = null;
 }
 
+// The call Mute and Speaker act on, from the first moment: one dialling, ringing out, answered and
+// connecting, or live. A call still ringing here has only Answer and Decline.
+function _voiceCurrentCall() {
+    var incoming = lxstVoiceState.incoming;
+    return lxstVoiceState.active || (incoming && incoming.status !== 'ringing' ? incoming : null);
+}
+
+// Who a call is with and which way, kept from the dial or the ring to its end (a link id arrives late).
+function _voiceCallKey() {
+    var call = lxstVoiceState.active || lxstVoiceState.incoming;
+    if (!call) return '';
+    return (call.role || (call === lxstVoiceState.incoming ? 'incoming' : 'outgoing')) + ':' + _voicePeerLookupHash(call);
+}
+
+// Mute and the route belong to one call: a mute or Speaker set while it rings holds once it connects.
 function _voiceTrackEstablished(active) {
+    var key = _voiceCallKey();
+    if (key !== lxstVoiceState.controlsKey) {
+        lxstVoiceState.controlsKey = key;
+        _voiceResetCallControls();
+        if (key) _voiceRefreshOutputs();
+    }
     if (!active || active.status !== 'established') {
         lxstVoiceState.establishedAtMs = null;
         lxstVoiceState.establishedLinkId = null;
-        _voiceResetCallControls();
         _voiceSyncElapsedTimer();
         return;
     }
     if (lxstVoiceState.establishedLinkId !== active.link_id || !lxstVoiceState.establishedAtMs) {
         lxstVoiceState.establishedLinkId = active.link_id;
         lxstVoiceState.establishedAtMs = Date.now();
-        _voiceResetCallControls();
+        _voiceRefreshOutputs();
     }
     _voiceSyncElapsedTimer();
 }
 
 function _androidCallRouteBridge() {
-    if (!window.RatspeakAndroid) return null;
-    if (typeof window.RatspeakAndroid.primeCallAudioRoute !== 'function') return null;
-    if (typeof window.RatspeakAndroid.startCallAudioRoute !== 'function') return null;
-    if (typeof window.RatspeakAndroid.stopCallAudioRoute !== 'function') return null;
-    return window.RatspeakAndroid;
+    return (window.RS && window.RS.androidCallAudio) || null;
 }
 
 function _voiceNativeRouteName() {
-    return lxstVoiceState.speakerphone ? 'speaker' : 'earpiece';
+    return lxstVoiceState.audioRoute || 'earpiece';
 }
 
 function _voicePrimeNativeCallRoute() {
@@ -372,6 +496,13 @@ function _voiceSyncNativeAudioRoute(force) {
     if (!bridge) {
         _voiceNativeAudioRouteToken = null;
         _voiceNativeAudioRouteLastSyncAt = 0;
+        return;
+    }
+    // iOS holds the route and tells the page (`call_audio_route_changed`): the page sends only a choice
+    // (`_voiceSetRoute`) and the route's end, never its copy back, which would set an older choice over
+    // a newer one of CallKit's.
+    if (shouldRoute && _voiceIsIos()) {
+        _voiceNativeAudioRouteToken = 'ios';
         return;
     }
     if (!shouldRoute) {
@@ -421,9 +552,39 @@ function _voiceEnsurePlaybackReady() {
     });
 }
 
+// Getting the audio ready never holds a call back: past this the call goes on, and the host says
+// what it lacks.
+var VOICE_PREPARE_MS = 5000;
+function _voiceWithin(step) {
+    return function() {
+        return new Promise(function(resolve, reject) {
+            var timer = setTimeout(function() { resolve(true); }, VOICE_PREPARE_MS);
+            Promise.resolve().then(step).then(function(value) {
+                clearTimeout(timer);
+                resolve(value);
+            }, function(err) {
+                clearTimeout(timer);
+                reject(err);
+            });
+        });
+    };
+}
+
 function _voiceSyncRingtone() {
     if (!window.RS || !RS.ringtones || typeof RS.ringtones.sync !== 'function') return;
-    RS.ringtones.sync(lxstVoiceState);
+    var state = lxstVoiceState;
+    // One ring: Android's is `:alerts`' alone, which only Ratspeak Core binds, so standalone rings
+    // here; iOS's is this page's while Ratspeak is in front, else CallKit's, and one Focus kept quiet
+    // stays quiet here too.
+    var alertsRing = !!window.RatspeakAndroid && !(RS.androidClient && RS.androidClient.standalone());
+    var ringsElsewhere = alertsRing ? !!state.incoming : !!state.incoming && !_voiceRingAudible(state.incoming);
+    if (ringsElsewhere || (alertsRing && state.active && state.active.role === 'incoming')) {
+        state = Object.assign({}, state, {
+            incoming: null,
+            active: state.active && state.active.role === 'incoming' ? null : state.active
+        });
+    }
+    RS.ringtones.sync(state);
 }
 
 function _voiceStopRingtone() {
@@ -446,6 +607,7 @@ function _voiceHandleRingtoneTimeout() {
     }).then(function() {
         _voiceRingtoneTimeoutInFlight = false;
         if (!lxstVoiceState.active || lxstVoiceState.active.status === 'established') return;
+        _voiceSetCallOutcome('no_answer', lxstVoiceState.active, '');
         lxstVoiceState.active = null;
         lxstVoiceState.incoming = null;
         lxstVoiceState.audioRunning = false;
@@ -478,6 +640,12 @@ function _voicePeerAddress(call) {
     return _voicePeerLookupHash(call) || call.remote_identity || '';
 }
 
+// The host's name for the call's peer, unless it is only their short address.
+function _voiceHostName(call) {
+    var name = call && typeof call.remote_name === 'string' ? call.remote_name.trim() : '';
+    return name && !/^[0-9a-f]{6}\.\.[0-9a-f]{6}$/.test(name) ? name : '';
+}
+
 function _voicePeerDisplayInfo(call) {
     var lookupHash = _voicePeerLookupHash(call);
     var address = _voicePeerAddress(call);
@@ -493,6 +661,11 @@ function _voicePeerDisplayInfo(call) {
             };
         }
     }
+    var hostName = _voiceHostName(call);
+    if (hostName || (call && call.seeded && !address)) {
+        // A call opened from an alert's link before the host showed it: Hide callers names no one.
+        return { name: hostName || VOICE_UNNAMED, address: address, avatarHash: avatarHash, hasName: true };
+    }
     return {
         name: 'Unknown caller',
         address: address || lookupHash,
@@ -502,9 +675,7 @@ function _voicePeerDisplayInfo(call) {
 }
 
 function _voicePeerName(call) {
-    var info = _voicePeerDisplayInfo(call);
-    if (info.hasName) return info.name;
-    return info.address || 'Unknown caller';
+    return _voicePeerDisplayInfo(call).name;
 }
 
 function _voicePeerSurfaceTitle(call) {
@@ -513,20 +684,31 @@ function _voicePeerSurfaceTitle(call) {
 
 function _voiceCallSurfaceAvatarHtml(call, size) {
     var info = _voicePeerDisplayInfo(call);
-    if (typeof identityAvatar === 'function') {
-        return identityAvatar(info.avatarHash || info.address || '', size);
-    }
-    return _voiceIcon('phone', Math.max(18, Math.round(size * 0.45)));
+    return identityAvatar(info.avatarHash || info.address || '', size);
 }
 
-function _voiceWireHangupProximity(surfaceId, hangupId) {
+// Who a call is with, for its screen: a name prints the contact rows' 8…4 address, and a stranger's
+// 8…8 is their name. Never all 32 characters, and no copy control on a call.
+function _voiceCallPeer(call) {
+    var info = _voicePeerDisplayInfo(call);
+    var address = info.address || info.avatarHash || '';
+    return {
+        hash: _voicePeerLookupHash(call) || address,
+        avatar: info.avatarHash || address,
+        name: info.name,
+        named: info.hasName,
+        address: address ? (info.hasName ? RS.kit.hash.short(address) : RS.kit.hash.mid(address)) : ''
+    };
+}
+
+function _voiceWireHangupProximity(surfaceId) {
     var surface = document.getElementById(surfaceId);
-    var hangup = document.getElementById(hangupId);
-    if (!surface || !hangup || surface._voiceHangupProximityBound) return;
+    if (!surface || surface._voiceHangupProximityBound) return;
     surface._voiceHangupProximityBound = true;
     surface.addEventListener('click', function(e) {
         if (e.target && e.target.closest && e.target.closest('button')) return;
-        if (!lxstVoiceState.active || hangup.style.display === 'none') return;
+        var hangup = surface.querySelector('[data-call-act="end"]');
+        if (!lxstVoiceState.active || !hangup) return;
         var surfaceRect = surface.getBoundingClientRect();
         var buttonRect = hangup.getBoundingClientRect();
         var pad = 12;
@@ -538,9 +720,12 @@ function _voiceWireHangupProximity(surfaceId, hangupId) {
             y >= Math.max(surfaceRect.top, buttonRect.top - pad) &&
             y <= Math.min(surfaceRect.bottom, buttonRect.bottom + pad);
         if (inExpandedButton) _voiceHangupCall();
+        else if (_voiceIsPhone()) _voiceRestoreCallScreen();
     });
 }
 
+// The strip (in a conversation) and the floating bar (elsewhere on a phone): the call at a glance with
+// its quick controls; on a phone it is the minimised call screen, and a tap on it brings the screen back.
 function _voiceRenderCallSurface(ids) {
     var surface = document.getElementById(ids.surface);
     if (!surface) return;
@@ -548,73 +733,86 @@ function _voiceRenderCallSurface(ids) {
     var incoming = lxstVoiceState.incoming;
     var titleEl = document.getElementById(ids.title);
     var statusEl = document.getElementById(ids.status);
-    var answerBtn = document.getElementById(ids.answer);
-    var rejectBtn = document.getElementById(ids.reject);
-    var hangupBtn = document.getElementById(ids.hangup);
-    var controls = ids.controls ? document.getElementById(ids.controls) : null;
-    var muteBtn = ids.mute ? document.getElementById(ids.mute) : null;
-    var speakerBtn = ids.speaker ? document.getElementById(ids.speaker) : null;
-    var peer = active || incoming;
+    var actions = document.getElementById(ids.actions);
+    // iOS: a ringing call is CallKit's to show while Ratspeak is not in front.
+    var ringingElsewhere = !!incoming && !active && incoming.status === 'ringing' && !_voicePageRings(incoming);
+    var peer = ringingElsewhere ? null : active || incoming;
     var avatarEl = surface.querySelector('.lxst-call-strip-indicator');
+    // A call that ended while minimised says so here for a moment, with nothing to press.
+    var ended = !peer && _voiceScreen.minimised && _voiceScreen.ended && _voiceScreen.ended.outcome === 'ended'
+        ? _voiceScreen.ended : null;
 
-    surface.hidden = !peer;
-    surface.classList.toggle('is-incoming', !!incoming && !active);
+    surface.hidden = !peer && !ended;
+    surface.classList.toggle('is-ended', !!ended);
+    surface.classList.toggle('is-ptt', !!(active && active.push_to_talk));
+    surface.classList.toggle('is-incoming', !!peer && !!incoming && !active);
     surface.classList.toggle('is-active', !!(active && active.status === 'established'));
     surface.classList.toggle('is-connecting', !!(
         (active && active.status !== 'established') ||
         (incoming && incoming.status !== 'ringing')
     ));
-    if (!peer) return;
+    if (ended) {
+        var endedSize = ids.global ? 48 : 42;
+        var endedFace = ended.peer.avatar + '|' + endedSize;
+        if (avatarEl && avatarEl.getAttribute('data-face') !== endedFace) {
+            avatarEl.setAttribute('data-face', endedFace);
+            avatarEl.innerHTML = identityAvatar(ended.peer.avatar || '', endedSize);
+        }
+        if (titleEl) {
+            titleEl.textContent = ended.peer.name;
+            titleEl.title = ended.peer.name;
+        }
+        if (statusEl) statusEl.textContent = _voiceEndedStatus(ended);
+        if (actions) _voiceSyncCallButtons(actions, []);
+        return;
+    }
+    if (!peer) {
+        if (actions) _voiceSyncCallButtons(actions, []);
+        return;
+    }
 
+    var phone = _voiceIsPhone();
+    var main = surface.querySelector('.lxst-call-strip-main');
+    if (main) {
+        if (phone) {
+            main.setAttribute('role', 'button');
+            main.setAttribute('tabindex', '0');
+            main.setAttribute('aria-label', 'Back to the call with ' + _voicePeerName(peer));
+        } else {
+            ['role', 'tabindex', 'aria-label'].forEach(function(name) { main.removeAttribute(name); });
+        }
+    }
     if (avatarEl) {
-        avatarEl.innerHTML = _voiceCallSurfaceAvatarHtml(peer, ids.global ? 48 : 42);
+        var face = _voicePeerDisplayInfo(peer).avatarHash + '|' + (ids.global ? 48 : 42);
+        if (avatarEl.getAttribute('data-face') !== face) {
+            avatarEl.setAttribute('data-face', face);
+            avatarEl.innerHTML = _voiceCallSurfaceAvatarHtml(peer, ids.global ? 48 : 42);
+        }
     }
     if (titleEl) {
         titleEl.textContent = _voicePeerSurfaceTitle(peer);
         titleEl.title = titleEl.textContent;
     }
     if (statusEl) {
-        var status = active
-            ? (ids.global ? _voiceGlobalStatusLabel(active) : _voiceActiveStatusLabel(active))
+        statusEl.textContent = active
+            ? _voiceCallStatusLine(active)
             : (incoming.status === 'ringing' ? 'Incoming call' : _voiceStatusLabel(incoming.status));
-        var audioIssue = active && !ids.global ? _voiceAudioIssueLabel() : '';
-        if (audioIssue) status += ' - ' + audioIssue;
-        statusEl.textContent = status;
     }
+    if (actions) _voiceSyncCallButtons(actions, _voiceStripControls(active, incoming));
+}
 
-    var showIncomingActions = !!incoming && !active && incoming.status === 'ringing';
-    var showIncomingHangup = !!incoming && !active && incoming.status !== 'ringing';
-    if (answerBtn) answerBtn.style.display = showIncomingActions ? '' : 'none';
-    if (rejectBtn) rejectBtn.style.display = showIncomingActions ? '' : 'none';
-    if (hangupBtn) {
-        hangupBtn.style.display = active || showIncomingHangup ? '' : 'none';
-        hangupBtn.innerHTML = _voiceIcon('phone', 16) + '<span>Hang up</span>';
+function _voiceStripControls(active, incoming) {
+    if (incoming && !active) {
+        return incoming.status === 'ringing'
+            ? [_voiceControl('decline'), _voiceControl('answer')]
+            : [_voiceControl('end')];
     }
-
-    var showCallControls = !!(active && active.status === 'established');
-    if (controls) controls.hidden = !showCallControls;
-    if (muteBtn) {
-        var muteLabel = lxstVoiceState.microphoneMuted ? 'Unmute microphone' : 'Mute microphone';
-        if (!lxstVoiceState.audioMicrophone) muteLabel = 'Microphone unavailable';
-        muteBtn.style.display = showCallControls ? '' : 'none';
-        muteBtn.disabled = showCallControls && !lxstVoiceState.audioMicrophone;
-        muteBtn.classList.toggle('is-muted', !!lxstVoiceState.microphoneMuted);
-        muteBtn.setAttribute('aria-pressed', lxstVoiceState.microphoneMuted ? 'true' : 'false');
-        muteBtn.setAttribute('title', muteLabel);
-        muteBtn.setAttribute('aria-label', muteLabel);
-        muteBtn.innerHTML = _voiceIcon('mic', 18);
-    }
-    if (speakerBtn) {
-        var canRouteSpeaker = !!_androidCallRouteBridge();
-        var speakerLabel = lxstVoiceState.speakerphone ? 'Use earpiece' : 'Use speaker';
-        speakerBtn.style.display = showCallControls && canRouteSpeaker ? '' : 'none';
-        speakerBtn.disabled = !(showCallControls && canRouteSpeaker);
-        speakerBtn.classList.toggle('is-on', !!lxstVoiceState.speakerphone);
-        speakerBtn.setAttribute('aria-pressed', lxstVoiceState.speakerphone ? 'true' : 'false');
-        speakerBtn.setAttribute('title', speakerLabel);
-        speakerBtn.setAttribute('aria-label', speakerLabel);
-        speakerBtn.innerHTML = _voiceIcon(lxstVoiceState.speakerphone ? 'speaker-on' : 'speaker', 18);
-    }
+    var live = active.status === 'established';
+    var row = [];
+    if (live && active.push_to_talk) row.push(_voiceControl('talk'));
+    else if (live) row.push(_voiceControl('mute'));
+    row.push(_voiceControl('end'));
+    return row;
 }
 
 function _voiceActiveMatchesContact(hash) {
@@ -698,14 +896,19 @@ function _voiceCancelMemoForCall() {
 
 function _voiceStartCall(hash) {
     if (!lxstVoiceState.available || !hash) return Promise.resolve();
+    // Calls go through Ratspeak Core: while it is off, the button says so.
+    if (typeof RS !== 'undefined' && RS.coreOff && RS.coreOff.active()) return Promise.resolve(RS.coreOff.refuseCall());
     var dialToken = ++_voiceDialToken;
     _voiceHaptic('selection');
     _voiceBlockMobileNavigation(280);
     _voiceResetCallControls();
+    _voiceSetCallOutcome(null);
+    _voiceScreen.minimised = false;
     lxstVoiceState.lastDialHash = hash;
     _voiceSetOptimisticOutgoing(hash);
+    setTimeout(function() { _voiceDialDeadline(dialToken); }, VOICE_OUTGOING_TIMEOUT_MS + VOICE_HOST_GRACE_MS);
     renderVoiceUi();
-    return _voiceCancelMemoForCall().then(_voiceAfterNextPaint).then(_voiceEnsurePlaybackReady).then(_voiceEnsureMicrophonePermission).then(function() {
+    return _voiceCancelMemoForCall().then(_voiceAfterNextPaint).then(_voiceWithin(_voiceEnsurePlaybackReady)).then(_voiceWithin(_voiceEnsureMicrophonePermission)).then(function() {
         if (dialToken !== _voiceDialToken || !_voiceActiveMatchesContact(hash)) return;
         _voicePrimeNativeCallRoute();
         return RS.invoke('voice_call', { args: { hash: hash } }).then(function(result) {
@@ -714,31 +917,142 @@ function _voiceStartCall(hash) {
             renderVoiceUi();
         }).catch(function(err) {
             if (dialToken !== _voiceDialToken || !_voiceActiveMatchesContact(hash)) return;
-            lxstVoiceState.lastDialHash = null;
-            lxstVoiceState.active = null;
-            lxstVoiceState.incoming = null;
-            lxstVoiceState.audioRunning = false;
-            lxstVoiceState.audioMicrophone = false;
-            lxstVoiceState.audioSpeaker = false;
-            _voiceReleaseNativeCallRoutePrime();
-            _voiceHaptic('error');
-            _voiceNotify((err && err.message) || 'Could not start call');
-            renderVoiceUi();
+            _voiceDialFailed(err);
         });
     }).catch(function(err) {
         if (dialToken !== _voiceDialToken || !_voiceActiveMatchesContact(hash)) return;
-        lxstVoiceState.lastDialHash = null;
-        lxstVoiceState.active = null;
-        lxstVoiceState.incoming = null;
-        lxstVoiceState.audioRunning = false;
-        lxstVoiceState.audioMicrophone = false;
-        lxstVoiceState.audioSpeaker = false;
-        _voiceReleaseNativeCallRoutePrime();
-        _voiceHaptic('error');
-        _voiceNotify((err && err.message) || 'Could not start call');
+        _voiceDialFailed(err);
+    });
+}
+
+// A caller gives up after 30 s, as the host does; the host's own word
+// gets a moment first, and a dial whose end the host never reported ends here all the same.
+var VOICE_OUTGOING_TIMEOUT_MS = 30000;
+var VOICE_HOST_GRACE_MS = 2000;
+function _voiceDialDeadline(dialToken) {
+    var active = lxstVoiceState.active;
+    if (dialToken !== _voiceDialToken || !active || active.role !== 'outgoing' ||
+        active.status === 'established' || _voiceScreen.localEnd) return;
+    _voiceCancelPendingDial();
+    _voiceSuppressNoAnswerCueUntil = Date.now() + 2000;
+    _voiceEndCommand('voice_hangup').catch(function(err) {
+        window.RS.diag('warn', '[lxst] dial deadline hang-up failed:', err);
+    });
+    // No link yet: the far side was never reached.
+    var outcome = active.link_id ? _voiceCallOutcome(active, null, null, false, false) : 'failed';
+    _voiceCallGone(null, null, null, null);
+    var shown = _voiceSetCallOutcome(outcome, active, '');
+    if (outcome === 'failed' && !shown) _voiceNotify('Couldn’t start the call');
+    if (outcome === 'no_answer') _voicePlayNoAnswerCue();
+    renderVoiceUi();
+}
+
+// A dial the host refused: a phone's call screen says Could not connect; elsewhere a toast says why.
+function _voiceDialFailed(err) {
+    var shown = _voiceSetCallOutcome('failed', lxstVoiceState.active, '');
+    lxstVoiceState.lastDialHash = null;
+    lxstVoiceState.active = null;
+    lxstVoiceState.incoming = null;
+    lxstVoiceState.audioRunning = false;
+    lxstVoiceState.audioMicrophone = false;
+    lxstVoiceState.audioSpeaker = false;
+    _voiceReleaseNativeCallRoutePrime();
+    _voiceHaptic('error');
+    window.RS.diag('warn', '[lxst] call failed:', err);
+    if (!shown) _voiceNotify('Couldn’t start the call');
+    renderVoiceUi();
+}
+
+// The host's call state now: back at a ringing call from its alert, or after the call screen acted.
+// The host's voice state once a host answers, and again on each return: the page starts before
+// its link attaches (on iOS, always), and an unanswered first read left Call hidden for good.
+// `returned`: the link came back after being down. A host with no call then means it restarted under the call,
+// however quickly, so the call on screen went with it; a host that only reconnected still reports its call.
+function _voiceProbeStatus(returned) {
+    return RS.invoke('voice_status').then(function(status) {
+        lxstVoiceState.available = true;
+        lxstVoiceState.running = !!(status && status.running);
+        if (status && typeof status.microphone_muted === 'boolean') {
+            lxstVoiceState.microphoneMuted = status.microphone_muted;
+        }
+        if (status && status.snapshot) _voiceHandleUpdate(status.snapshot);
+        else if (returned === true && (lxstVoiceState.active || lxstVoiceState.incoming)) {
+            _voiceCallGone(lxstVoiceState.active, lxstVoiceState.incoming, null, 'host_gone');
+            renderVoiceUi();
+        } else renderVoiceUi();
+        return _voiceReadIosRing();
+    }).catch(function() {
+        lxstVoiceState.available = false;
         renderVoiceUi();
     });
 }
+
+function _voiceWatchHost() {
+    var ready = RS.hostState && typeof RS.hostState.whenReady === 'function' ? RS.hostState.whenReady() : Promise.resolve();
+    ready.then(function() { _voiceProbeStatus(false); });
+    var goneTimer = null;
+    var down = false;
+    RS.listen('host_state', function(payload) {
+        var state = payload && payload.state;
+        if (state === 'ready') {
+            clearTimeout(goneTimer);
+            goneTimer = null;
+            var returned = down;
+            down = false;
+            _voiceProbeStatus(returned);
+            return;
+        }
+        down = true;
+        // Ratspeak Core went away mid-call: the call went with it, so the screen says so instead of waiting.
+        if (goneTimer || !(lxstVoiceState.active || lxstVoiceState.incoming)) return;
+        goneTimer = setTimeout(function() {
+            goneTimer = null;
+            if (!(lxstVoiceState.active || lxstVoiceState.incoming)) return;
+            if (RS.hostState && RS.hostState.current && RS.hostState.current() === 'ready') return;
+            _voiceCallGone(lxstVoiceState.active, lxstVoiceState.incoming, null, 'host_gone');
+            renderVoiceUi();
+        }, VOICE_HOST_GONE_MS);
+    });
+}
+
+function _voiceRefreshStatus() {
+    return RS.invoke('voice_status').then(function(status) {
+        if (status && typeof status.microphone_muted === 'boolean') {
+            lxstVoiceState.microphoneMuted = status.microphone_muted;
+        }
+        if (status && status.snapshot) _voiceHandleUpdate(status.snapshot);
+        else renderVoiceUi();
+    }).catch(function() {});
+}
+window.voiceRefreshStatus = _voiceRefreshStatus;
+
+// The caller of the call on `linkId`, for an alert's tap to open their conversation.
+window.voiceCallerOf = function(linkId) {
+    var call = [lxstVoiceState.incoming, lxstVoiceState.active].filter(function(c) {
+        return c && c.link_id === linkId;
+    })[0];
+    var hash = call && (call.remote_lxmf_destination || call.remote_identity);
+    return typeof hash === 'string' && /^[0-9a-f]{32}$/.test(hash) ? hash : null;
+};
+
+// Android's Answer on the call notification: the ringing call it named, answered as the screen's Answer does.
+window.voiceAnswerFromAlert = function(linkId) {
+    if (!_voiceIncomingIsExact(linkId) || lxstVoiceState.incoming.status !== 'ringing') return false;
+    _voiceScreen.minimised = false;
+    _voiceAnswerCall();
+    return true;
+};
+
+// A missed call's Call back: the caller's conversation, then the call, once the host says calls run.
+window.voiceCallBack = function(hash, isCurrent) {
+    return _voiceProbeStatus().then(function() {
+        if ((typeof isCurrent === 'function' && !isCurrent()) || !lxstVoiceState.available) return false;
+        if (lxstVoiceState.active || lxstVoiceState.incoming) return false;
+        if (typeof openConversationWith === 'function') openConversationWith(hash, { thread: '' });
+        _voiceStartCall(hash);
+        return true;
+    });
+};
 
 function _voiceAnswerCall() {
     var incoming = lxstVoiceState.incoming;
@@ -749,11 +1063,13 @@ function _voiceAnswerCall() {
     _voiceHaptic('selection');
     incoming.status = 'answering';
     renderVoiceUi();
-    return _voiceCancelMemoForCall().then(_voiceEnsurePlaybackReady).then(_voiceEnsureMicrophonePermission).then(function() {
+    return _voiceCancelMemoForCall().then(_voiceWhenHost).then(_voiceWithin(_voiceEnsurePlaybackReady)).then(_voiceWithin(_voiceEnsureMicrophonePermission)).then(function() {
         if (answerToken !== _voiceAnswerToken || !_voiceIncomingIsExact(expectedLinkId)) return;
         _voiceResetCallControls();
         _voicePrimeNativeCallRoute();
-        return RS.invoke('voice_answer', { args: { link_id: expectedLinkId } }).then(function(result) {
+        // iOS: the shell starts the call as CallKit's first (no incoming UI), then answers it at the host.
+        var answerArgs = { args: { link_id: expectedLinkId } };
+        return (_voiceIsIos() ? _voiceCommand('ios_call_answer', answerArgs) : _voiceCommand('voice_answer', answerArgs)).then(function(result) {
             if (answerToken !== _voiceAnswerToken || !_voiceIncomingIsExact(expectedLinkId)) return;
             _voiceHaptic('success');
             // Command completion confirms exact call admission, not remote
@@ -766,7 +1082,8 @@ function _voiceAnswerCall() {
             lxstVoiceState.incoming.status = 'ringing';
             _voiceReleaseNativeCallRoutePrime();
             _voiceHaptic('error');
-            _voiceNotify((err && err.message) || 'Could not answer call');
+            window.RS.diag('warn', '[lxst] answer failed:', err);
+            _voiceNotify('Couldn’t answer');
             renderVoiceUi();
         });
     }).catch(function(err) {
@@ -774,7 +1091,8 @@ function _voiceAnswerCall() {
         lxstVoiceState.incoming.status = 'ringing';
         _voiceReleaseNativeCallRoutePrime();
         _voiceHaptic('error');
-        _voiceNotify((err && err.message) || 'Could not answer call');
+        window.RS.diag('warn', '[lxst] answer failed:', err);
+        _voiceNotify('Couldn’t answer');
         renderVoiceUi();
     });
 }
@@ -784,10 +1102,53 @@ function _voiceRejectCall() {
     _voiceCancelPendingDial();
     _voiceHaptic('warning');
     _voiceSuppressNoAnswerCueUntil = Date.now() + 2000;
-    return RS.invoke('voice_reject').catch(function() {});
+    _voiceScreen.localEnd = true;
+    renderVoiceUi();
+    return _voiceWhenHost().then(function() { return _voiceEndCommand('voice_reject'); })
+        .then(_voiceSettleEnd, function(err) {
+            window.RS.diag('warn', '[lxst] decline failed:', err);
+            _voiceScreen.localEnd = false;
+            if (lxstVoiceState.incoming) _voiceNotify('Couldn’t decline');
+            renderVoiceUi();
+        });
+}
+
+// A call control that hears nothing back in this long has failed: the host or the link is gone.
+var VOICE_COMMAND_DEADLINE_MS = 8000;
+function _voiceCommand(name, args) {
+    return new Promise(function(resolve, reject) {
+        var timer = setTimeout(function() {
+            var err = new Error('No answer from Ratspeak Core');
+            err.code = 'timeout';
+            reject(err);
+        }, VOICE_COMMAND_DEADLINE_MS);
+        RS.invoke(name, args).then(function(value) {
+            clearTimeout(timer);
+            resolve(value);
+        }, function(err) {
+            clearTimeout(timer);
+            reject(err);
+        });
+    });
+}
+
+// End or Decline. On iPhone the shell runs it (`ios_call_end`), and ends CallKit's call itself if the
+// host cannot, so the phone is never left in a call it cannot end.
+function _voiceEndCommand(name) {
+    if (!_voiceIsIos()) return _voiceCommand(name);
+    var call = lxstVoiceState.active || lxstVoiceState.incoming;
+    return _voiceCommand('ios_call_end', { args: { link_id: (call && call.link_id) || null } });
+}
+
+// A call screen can show before the host attaches (an alert's link on iOS): its actions wait for it, briefly.
+function _voiceWhenHost() {
+    var ready = RS.hostState && typeof RS.hostState.whenReady === 'function' ? RS.hostState.whenReady() : null;
+    if (!ready) return Promise.resolve();
+    return Promise.race([ready, new Promise(function(resolve) { setTimeout(resolve, 10000); })]);
 }
 
 function _voiceHangupCall() {
+    _voiceStopTalk();
     _voiceStopRingtone();
     _voiceCancelPendingDial();
     _voiceAnswerToken++;
@@ -797,61 +1158,280 @@ function _voiceHangupCall() {
     var previousIncomingStatus = lxstVoiceState.incoming && lxstVoiceState.incoming.status;
     if (lxstVoiceState.active) lxstVoiceState.active.status = 'ending';
     if (lxstVoiceState.incoming) lxstVoiceState.incoming.status = 'ending';
+    _voiceScreen.localEnd = true;
     renderVoiceUi();
-    return RS.invoke('voice_hangup').catch(function(err) {
+    // A call still on after a failed end says so, and End works again.
+    return _voiceEndCommand('voice_hangup').then(_voiceSettleEnd, function(err) {
+        window.RS.diag('warn', '[lxst] hang-up failed:', err);
+        _voiceScreen.localEnd = false;
         if (lxstVoiceState.active && previousActiveStatus) lxstVoiceState.active.status = previousActiveStatus;
         if (lxstVoiceState.incoming && previousIncomingStatus) lxstVoiceState.incoming.status = previousIncomingStatus;
-        _voiceHaptic('error');
-        _voiceNotify((err && err.message) || 'Could not hang up call');
+        if (lxstVoiceState.active || lxstVoiceState.incoming) _voiceNotify('Couldn’t end the call');
         renderVoiceUi();
     });
 }
 
-function _voiceToggleMute() {
+// The host took End or Decline: the call screen ends once the host has no call, even if its word that
+// the call ended never comes. A call the host still holds is asked after again, until the deadline.
+var VOICE_END_RECHECK_MS = 1500;
+function _voiceSettleEnd(reply, waited) {
+    waited = waited || 0;
+    var key = _voiceCallKey();
+    if (!_voiceScreen.localEnd || !key) return Promise.resolve();
+    var read = reply && reply.running === false ? Promise.resolve({ snapshot: null }) : RS.invoke('voice_status');
+    return read.then(function(status) { return status || {}; }, function() { return null; }).then(function(status) {
+        var call = lxstVoiceState.active || lxstVoiceState.incoming;
+        if (!_voiceScreen.localEnd || _voiceCallKey() !== key) return;
+        var held = status && status.snapshot && status.snapshot.active_call;
+        var gone = !!status && (!held || (!!call.link_id && held.link_id !== call.link_id));
+        if (gone || waited >= VOICE_COMMAND_DEADLINE_MS) {
+            _voiceCallGone(lxstVoiceState.active, lxstVoiceState.incoming, call.link_id || null, null);
+            renderVoiceUi();
+            return;
+        }
+        return new Promise(function(resolve) { setTimeout(resolve, VOICE_END_RECHECK_MS); }).then(function() {
+            return _voiceSettleEnd(null, waited + VOICE_END_RECHECK_MS);
+        });
+    });
+}
+
+// Constrained calls use a native, exact-Link PTT lease. Pointer/keyboard release,
+// navigation and UI suspension revoke it; renewal cannot extend the 10s burst.
+var _voiceTalkSerial = 0;
+var _voiceTalkHeld = null;
+function _voiceStopTalk() {
+    var held = _voiceTalkHeld;
+    if (!held) return;
+    _voiceTalkHeld = null;
+    clearInterval(held.timer);
+    RS.invoke('voice_set_talk', { args: { link_id: held.link, serial: ++_voiceTalkSerial, pressed: false } }).catch(function() {});
+    renderVoiceUi();
+}
+function _voiceStartTalk() {
     var active = lxstVoiceState.active;
-    if (!active || active.status !== 'established' || !lxstVoiceState.audioMicrophone) return Promise.resolve();
+    if (_voiceTalkHeld || !active || !active.push_to_talk || active.status !== 'established' || !lxstVoiceState.audioMicrophone) return;
+    // A reloaded webview must advance the still-running native call's input
+    // serial. Restarting at zero would leave every fresh press stale.
+    if (Number.isSafeInteger(active.ptt_input_serial) && active.ptt_input_serial >= 0) {
+        _voiceTalkSerial = Math.max(_voiceTalkSerial, active.ptt_input_serial);
+    }
+    if (_voiceTalkSerial >= Number.MAX_SAFE_INTEGER - 1) return;
+    var held = { link: active.link_id, serial: ++_voiceTalkSerial, born: Date.now(), timer: null };
+    _voiceTalkHeld = held;
+    function renew() {
+        var current = lxstVoiceState.active;
+        if (_voiceTalkHeld !== held) return;
+        if (!current || current.link_id !== held.link || current.status !== 'established' || document.hidden || Date.now() - held.born >= 10000) {
+            _voiceStopTalk(); return;
+        }
+        RS.invoke('voice_set_talk', { args: { link_id: held.link, serial: held.serial, pressed: true } }).catch(function() {
+            if (_voiceTalkHeld === held) _voiceStopTalk();
+        });
+    }
+    held.timer = setInterval(renew, 250);
+    renew(); renderVoiceUi();
+}
+function _voiceWireTalkButton(button) {
+    button.style.touchAction = 'none';
+    button.addEventListener('pointerdown', function(e) {
+        if (e.button !== 0) return;
+        e.preventDefault(); button.setPointerCapture(e.pointerId); _voiceStartTalk();
+    });
+    ['pointerup', 'pointercancel', 'lostpointercapture', 'blur'].forEach(function(name) {button.addEventListener(name, _voiceStopTalk);});
+    button.addEventListener('keydown', function(e) {if (e.key === ' ' || e.key === 'Enter') {e.preventDefault();if (!e.repeat) _voiceStartTalk();}});
+    button.addEventListener('keyup', function(e) {if (e.key === ' ' || e.key === 'Enter') {e.preventDefault();_voiceStopTalk();}});
+    button.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+}
+window.addEventListener('blur', _voiceStopTalk);
+window.addEventListener('pagehide', _voiceStopTalk);
+document.addEventListener('visibilitychange', function() {if (document.hidden) _voiceStopTalk();});
+
+function _voiceToggleMute() {
+    // Always tappable: a missing microphone is its own fault, shown as "No microphone", never a dead Mute.
+    if (!_voiceCurrentCall()) return Promise.resolve();
     var nextMuted = !lxstVoiceState.microphoneMuted;
     var previousMuted = lxstVoiceState.microphoneMuted;
+    var intent = _voiceMuteIntent = { muted: nextMuted };
     lxstVoiceState.microphoneMuted = nextMuted;
     _voiceHaptic('selection');
     renderVoiceUi();
-    return RS.invoke('voice_set_microphone_muted', { args: { muted: nextMuted } }).then(function(result) {
+    return _voiceCommand('voice_set_microphone_muted', { args: { muted: nextMuted } }).then(function(result) {
+        if (_voiceMuteIntent !== intent) return;
+        _voiceMuteIntent = null;
         if (result && typeof result.microphone_muted === 'boolean') {
             lxstVoiceState.microphoneMuted = result.microphone_muted;
         }
         renderVoiceUi();
     }).catch(function(err) {
+        if (_voiceMuteIntent !== intent) return;
+        _voiceMuteIntent = null;
         lxstVoiceState.microphoneMuted = previousMuted;
         _voiceHaptic('error');
-        _voiceNotify((err && err.message) || 'Could not update microphone mute');
+        window.RS.diag('warn', '[lxst] mute failed:', err);
+        _voiceNotify(nextMuted ? 'Couldn’t mute' : 'Couldn’t unmute');
         renderVoiceUi();
     });
 }
 
-function _voiceToggleSpeaker() {
-    var active = lxstVoiceState.active;
-    if (!active || active.status !== 'established' || !_androidCallRouteBridge()) return;
-    var previousSpeakerphone = lxstVoiceState.speakerphone;
-    var nextSpeakerphone = !previousSpeakerphone;
+// The call's route: earpiece (a headset or Bluetooth wins, as iOS and Android route calls), speaker,
+// receiver (the phone's own earpiece over a headset), or one output's id from the shell's list.
+function _voiceSetRoute(role) {
+    if (!_voiceCurrentCall() || !_androidCallRouteBridge()) return;
+    var previous = lxstVoiceState.audioRoute;
+    if (!role || role === previous) return;
     var restartToken = ++_voiceSpeakerRestartToken;
-    lxstVoiceState.speakerphone = nextSpeakerphone;
+    // A list read before this choice must not undo it.
+    _voiceOutputsSeq++;
+    lxstVoiceState.audioRoute = role;
+    lxstVoiceState.speakerphone = role === 'speaker';
     _voiceHaptic('selection');
+    if (_voiceIsIos()) return _voiceChooseIosRoute(role, previous, restartToken);
     _voiceNativeAudioRouteToken = null;
     renderVoiceUi();
     setTimeout(function() {
         if (restartToken !== _voiceSpeakerRestartToken) return;
-        RS.invoke('voice_restart_speaker', { args: { speakerphone: nextSpeakerphone } }).catch(function(err) {
+        RS.invoke('voice_restart_speaker', { args: { speakerphone: role === 'speaker' } }).then(function() {
+            _voiceRefreshOutputs();
+        }).catch(function(err) {
             if (restartToken !== _voiceSpeakerRestartToken) return;
-            lxstVoiceState.speakerphone = previousSpeakerphone;
+            lxstVoiceState.audioRoute = previous;
+            lxstVoiceState.speakerphone = previous === 'speaker';
             _voiceNativeAudioRouteToken = null;
             _voiceHaptic('error');
-            _voiceNotify((err && err.message) || 'Could not switch audio route');
+            window.RS.diag('warn', '[lxst] route failed:', err);
+            _voiceNotify(role === 'speaker' ? 'Couldn’t switch to Speaker' : 'Couldn’t switch the audio');
             renderVoiceUi();
         });
     }, 280);
 }
 
+// iOS: the choice goes to the route's owner (`RatspeakRingtone`), which tells the page where the call is
+// now; until it answers, a word of the route from before the choice is not shown.
+var _voiceIosRouteChoice = null;
+function _voiceChooseIosRoute(role, previous, restartToken) {
+    _voiceIosRouteChoice = role;
+    renderVoiceUi();
+    var active = lxstVoiceState.active;
+    var args = { action: 'start', role: role, session_token: (active && active.link_id) || null };
+    return _voiceCommand('voice_call_audio_route', { args: args }).then(function() {
+        if (restartToken !== _voiceSpeakerRestartToken) return null;
+        _voiceIosRouteChoice = null;
+        return _voiceRefreshOutputs();
+    }).catch(function(err) {
+        if (restartToken !== _voiceSpeakerRestartToken) return;
+        _voiceIosRouteChoice = null;
+        lxstVoiceState.audioRoute = previous;
+        lxstVoiceState.speakerphone = previous === 'speaker';
+        _voiceHaptic('error');
+        window.RS.diag('warn', '[lxst] route failed:', err);
+        _voiceNotify(role === 'speaker' ? 'Couldn’t switch to Speaker' : 'Couldn’t switch the audio');
+        renderVoiceUi();
+    });
+}
+
+// Whether the call plays on the speaker: what the Speaker button shows and what its tap turns off.
+function _voiceOnSpeaker() {
+    return lxstVoiceState.audioRoute === 'speaker';
+}
+
+function _voiceToggleSpeaker() {
+    _voiceSetRoute(_voiceOnSpeaker() ? 'earpiece' : 'speaker');
+}
+
+var VOICE_OUTPUT_KINDS = ['receiver', 'speaker', 'headphones', 'bluetooth', 'car', 'usb', 'other'];
+function _voiceNormalizeOutputs(result) {
+    var list = result && Array.isArray(result.outputs) ? result.outputs : [];
+    var outputs = [];
+    list.forEach(function(o) {
+        if (!o || typeof o.id !== 'string' || !o.id || typeof o.name !== 'string' || !o.name) return;
+        outputs.push({ id: o.id, name: o.name, kind: VOICE_OUTPUT_KINDS.indexOf(o.kind) === -1 ? 'other' : o.kind });
+    });
+    var current = result && typeof result.current === 'string' ? result.current : null;
+    var role = result && typeof result.role === 'string' ? result.role : null;
+    var volume = result && typeof result.volume === 'number' && result.volume >= 0 && result.volume <= 100 ? result.volume : null;
+    return { outputs: outputs, current: current, role: role, volume: volume };
+}
+
+// A headset, Bluetooth device, or car: the outputs beyond the phone's own.
+function _voiceExternalOutputs() {
+    var data = lxstVoiceState.audioOutputs;
+    return data ? data.outputs.filter(function(o) { return o.kind !== 'receiver' && o.kind !== 'speaker'; }) : [];
+}
+
+function _voiceCurrentOutput() {
+    var data = lxstVoiceState.audioOutputs;
+    if (!data) return null;
+    var route = lxstVoiceState.audioRoute;
+    var byId = function(id) { return data.outputs.filter(function(o) { return o.id === id; })[0] || null; };
+    var byKind = function(kind) { return data.outputs.filter(function(o) { return o.kind === kind; })[0] || null; };
+    return byId(data.current) ||
+        (route === 'speaker' ? byKind('speaker') : route === 'receiver' ? byKind('receiver') : byId(route)) ||
+        _voiceExternalOutputs()[0] || byKind('receiver');
+}
+
+function _voiceOutputGlyph(kind) {
+    return kind === 'receiver' ? 'smartphone' : kind === 'speaker' ? 'volume' : 'headphones';
+}
+
+function _voiceRoleForOutput(output) {
+    return output.kind === 'receiver' ? 'receiver' : output.kind === 'speaker' ? 'speaker' : output.id;
+}
+
+var _voiceOutputsSeq = 0;
+function _voiceRefreshOutputs() {
+    if (!_androidCallRouteBridge() || !_voiceCurrentCall()) return Promise.resolve(null);
+    var seq = ++_voiceOutputsSeq;
+    return RS.invoke('voice_call_audio_outputs').then(function(result) {
+        if (seq !== _voiceOutputsSeq) return null;
+        return _voiceApplyOutputs(_voiceNormalizeOutputs(result));
+    }).catch(function() {
+        if (seq === _voiceOutputsSeq) lxstVoiceState.audioOutputs = null;
+        return null;
+    });
+}
+
+// The call's outputs, as read or as iOS pushed them (`call_audio_route_changed`). iOS holds the call's
+// route and says where it is now: CallKit's own speaker button or a new headset moves it, so Speaker and
+// the Audio sheet show what the call really uses.
+function _voiceApplyOutputs(data) {
+    lxstVoiceState.audioOutputs = data;
+    if (_voiceIsIos() && data.role && data.role !== lxstVoiceState.audioRoute &&
+        (!_voiceIosRouteChoice || data.role === _voiceIosRouteChoice)) {
+        lxstVoiceState.audioRoute = data.role;
+        lxstVoiceState.speakerphone = data.role === 'speaker';
+    }
+    // A device chosen in the Audio sheet that went away hands the call back to the default route.
+    var route = lxstVoiceState.audioRoute;
+    if (route !== 'earpiece' && route !== 'speaker' && route !== 'receiver' &&
+        !data.outputs.some(function(o) { return o.id === route; })) {
+        lxstVoiceState.audioRoute = 'earpiece';
+        _voiceNativeAudioRouteToken = null;
+    }
+    renderVoiceUi();
+    return data;
+}
+
+// The Audio sheet: the kit's menu (a bottom sheet on a phone) of the phone, its speaker, and each device.
+function _voiceOpenRouteSheet(trigger) {
+    var data = lxstVoiceState.audioOutputs;
+    var current = _voiceCurrentOutput();
+    if (!data || !data.outputs.length || !RS.kit || typeof RS.kit.menu !== 'function') return null;
+    return RS.kit.menu(trigger, {
+        title: 'Audio',
+        cls: 'call-route-sheet',
+        items: data.outputs.map(function(output) {
+            return {
+                label: output.name,
+                icon: _voiceOutputGlyph(output.kind),
+                checked: !!current && current.id === output.id,
+                onSelect: function() { _voiceSetRoute(_voiceRoleForOutput(output)); }
+            };
+        })
+    });
+}
+
 function renderVoiceUi() {
+    if (_voiceTalkHeld && (!lxstVoiceState.active || lxstVoiceState.active.link_id !== _voiceTalkHeld.link || lxstVoiceState.active.status !== 'established' || !lxstVoiceState.active.push_to_talk)) _voiceStopTalk();
     var callBtn = document.getElementById('lxst-call-btn');
     var active = lxstVoiceState.active;
     var incoming = lxstVoiceState.incoming;
@@ -859,16 +1439,14 @@ function renderVoiceUi() {
     var incomingMatches = _voiceIncomingMatchesContact();
 
     if (callBtn) {
+        // A call with this person moves to the call strip; elsewhere it disables Call.
         var canShow = lxstVoiceState.available && !!lxmfActiveContact && !activeMatches && !incomingMatches;
-        var isConnecting = !!(activeMatches && active && active.status !== 'established');
-        callBtn.style.display = canShow ? '' : 'none';
-        callBtn.classList.toggle('is-active', !!activeMatches);
-        callBtn.classList.toggle('is-connecting', isConnecting);
-        callBtn.classList.toggle('is-hangup', !!activeMatches && active && active.status === 'established');
+        callBtn.hidden = !canShow;
         callBtn.disabled = !!active && !activeMatches;
-        callBtn.title = callBtn.disabled ? 'Call in progress' : _voicePrimaryActionLabel();
-        callBtn.setAttribute('aria-label', callBtn.title);
-        callBtn.innerHTML = callBtn.disabled ? _voiceIcon('phone', 18) : _voicePrimaryActionIcon();
+        callBtn.title = callBtn.disabled ? 'Call in progress' : 'Call';
+        var who = lxmfActiveContact ? _conversationNameInfo(lxmfActiveContact, null, false) : null;
+        var first = who && !who.isHash ? String(who.name || '').trim().split(/\s+/)[0] : '';
+        callBtn.setAttribute('aria-label', callBtn.disabled ? 'Call in progress' : (first ? 'Call ' + first : 'Call'));
     }
 
     _voiceRestoreHeaderStatus();
@@ -877,110 +1455,574 @@ function renderVoiceUi() {
         surface: 'lxst-call-strip',
         title: 'lxst-call-strip-title',
         status: 'lxst-call-strip-status',
-        answer: 'lxst-call-answer-btn',
-        reject: 'lxst-call-reject-btn',
-        hangup: 'lxst-call-hangup-btn',
-        controls: 'lxst-call-strip-controls',
-        mute: 'lxst-call-mute-btn',
-        speaker: 'lxst-call-speaker-btn'
+        actions: 'lxst-call-strip-actions'
     });
     _voiceRenderCallSurface({
         surface: 'lxst-call-global',
         title: 'lxst-call-global-title',
         status: 'lxst-call-global-status',
-        answer: 'lxst-call-global-answer-btn',
-        reject: 'lxst-call-global-reject-btn',
-        hangup: 'lxst-call-global-hangup-btn',
-        controls: 'lxst-call-global-controls',
-        mute: 'lxst-call-global-mute-btn',
-        speaker: 'lxst-call-global-speaker-btn',
+        actions: 'lxst-call-global-actions',
         global: true
     });
+    _voiceRenderCallSurface({
+        surface: 'lxst-call-side',
+        title: 'lxst-call-side-title',
+        status: 'lxst-call-side-status',
+        actions: 'lxst-call-side-actions'
+    });
+    _voiceSyncSidebarCall();
 
-    renderVoiceIncomingSheet();
+    _voiceRenderCallScreen();
+    _voiceRenderCallsLive();
+    _voiceSyncAndroidCall();
     _voiceSyncElapsedTimer();
     _voiceSyncRingtone();
     _voiceSyncNativeAudioRoute();
 }
 
-function renderVoiceIncomingSheet() {
-    var incoming = lxstVoiceState.incoming;
-    var existing = document.getElementById('lxst-incoming-call-overlay');
-    var sheet = document.getElementById('lxst-incoming-call-sheet');
-    if (!incoming || incoming.status !== 'ringing') {
-        if (existing) existing.remove();
-        if (sheet) sheet.remove();
-        return;
+// Android: the window shows over the lock screen while its call screen shows
+// a ringing or live call, and the call service follows the call from its answer or dial (its notification
+// with the caller, the timer and Hang up, and Core-Telecom). Each is told only when it changes.
+var _voiceAndroidCall = { overLock: false, state: '' };
+
+function _voiceSyncAndroidCall() {
+    var bridge = window.RatspeakAndroid;
+    if (!bridge || typeof bridge.callState !== 'function') return;
+    var model = _voiceCallScreenModel();
+    var over = !!model && model.phase !== 'ended' && _voiceCallScreenShown(model);
+    if (over !== _voiceAndroidCall.overLock && typeof bridge.callScreenShown === 'function') {
+        _voiceAndroidCall.overLock = over;
+        try { bridge.callScreenShown(over); } catch (_) {}
     }
-    if (!existing || !sheet) {
-        if (existing) existing.remove();
-        if (sheet) sheet.remove();
-        existing = document.createElement('div');
-        existing.id = 'lxst-incoming-call-overlay';
-        existing.className = 'bottom-sheet-overlay active lxst-incoming-call-overlay';
-        sheet = document.createElement('div');
-        sheet.id = 'lxst-incoming-call-sheet';
-        sheet.className = 'bottom-sheet open lxst-incoming-call-sheet';
-        sheet.setAttribute('role', 'dialog');
-        sheet.setAttribute('aria-modal', 'true');
-        sheet.setAttribute('aria-labelledby', 'lxst-incoming-call-title');
-        sheet.innerHTML =
-            '<div class="bottom-sheet-handle"></div>' +
-            '<div class="bottom-sheet-header lxst-incoming-call-header">' +
-                '<div class="bottom-sheet-title" id="lxst-incoming-call-title">Incoming call</div>' +
-            '</div>' +
-            '<div class="bottom-sheet-body lxst-incoming-call-body">' +
-                '<div class="lxst-incoming-call-peer">' +
-                    '<div class="lxst-incoming-call-avatar" id="lxst-incoming-call-avatar"></div>' +
-                    '<div class="lxst-incoming-call-peer-meta">' +
-                        '<span class="lxst-incoming-call-label">Ringing</span>' +
-                        '<span class="lxst-incoming-call-name" id="lxst-incoming-call-name"></span>' +
-                        '<span class="lxst-incoming-call-address" id="lxst-incoming-call-address"></span>' +
-                    '</div>' +
-                '</div>' +
-            '</div>' +
-            '<div class="bottom-sheet-footer lxst-incoming-call-actions">' +
-                '<button class="lxst-call-action lxst-incoming-call-reject" id="lxst-incoming-call-reject" type="button" title="Reject call" aria-label="Reject call">' + _voiceIcon('phone-off', 18) + '<span>Reject</span></button>' +
-                '<button class="lxst-call-action lxst-call-action-answer" id="lxst-incoming-call-answer" type="button" title="Answer call" aria-label="Answer call">' + _voiceIcon('phone-incoming', 18) + '<span>Answer</span></button>' +
-            '</div>';
-        document.body.appendChild(existing);
-        document.body.appendChild(sheet);
-        var answer = document.getElementById('lxst-incoming-call-answer');
-        var reject = document.getElementById('lxst-incoming-call-reject');
-        if (answer) answer.addEventListener('click', _voiceAnswerCall);
-        if (reject) reject.addEventListener('click', _voiceRejectCall);
-        sheet.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape') {
-                e.stopPropagation();
-                _voiceRejectCall();
-            }
+    var active = lxstVoiceState.active;
+    var incoming = lxstVoiceState.incoming;
+    var call = active || (incoming && incoming.status !== 'ringing' ? incoming : null);
+    var state = '';
+    if (call) {
+        state = JSON.stringify({
+            link: call.link_id || '',
+            name: _voiceCallPeer(call).name,
+            address: _voicePeerLookupHash(call) || '',
+            incoming: call === incoming || call.role === 'incoming',
+            since: active && active.status === 'established' ? (lxstVoiceState.establishedAtMs || 0) : 0,
+            // Telecom mirrors the host's mute, and ends a call this person ended as LOCAL, any other as REMOTE.
+            muted: !!lxstVoiceState.microphoneMuted,
+            ending: !!_voiceScreen.localEnd
         });
     }
-    var avatar = document.getElementById('lxst-incoming-call-avatar');
-    var name = document.getElementById('lxst-incoming-call-name');
-    var address = document.getElementById('lxst-incoming-call-address');
-    var peerInfo = _voicePeerDisplayInfo(incoming);
-    if (avatar && typeof identityAvatar === 'function') {
-        avatar.innerHTML = identityAvatar(peerInfo.avatarHash || incoming.remote_identity, 44);
+    if (state === _voiceAndroidCall.state) return;
+    _voiceAndroidCall.state = state;
+    try { bridge.callState(state); } catch (_) {}
+}
+
+// The call screen: on a phone, the whole screen for a call
+// from ringing to how it ended, the face high and the controls low as CallKit places them; on desktop,
+// only a ringing call, as a dialog. "Back to Ratspeak" minimises it to the strip or the floating bar,
+// and a tap on either brings it back. Ringing always shows it.
+var VOICE_UNKNOWN_NOTE = 'Not in your contacts. Answer only if you expect this call.';
+var VOICE_SLOW_NOTE = 'The connection is slow, so one person talks at a time.';
+var VOICE_OUTCOMES = { ended: 'Call ended', no_answer: 'No answer', declined: 'Declined', busy: 'Busy', failed: 'Could not connect', missed: 'Missed call' };
+var VOICE_ENDED_HOLD_MS = 1500;
+var VOICE_HOST_GONE_MS = 2000;
+// A call no one is named for: Hide callers, before the host shows who.
+var VOICE_UNNAMED = 'Ratspeak call';
+var _voiceScreen = { minimised: false, ended: null, endTimer: null, localEnd: false, announced: '', opener: null };
+
+function _voiceIsPhone() {
+    return !!(RS.kit && typeof RS.kit.compact === 'function' && RS.kit.compact());
+}
+
+// How a call that just went away ended, from what it was: an answered call ended (either side); one
+// this person hung up or declined before it connected closes at once; otherwise the reason says.
+function _voiceCallOutcome(previousActive, previousIncoming, reason, local, connected) {
+    if (previousActive && (connected || previousActive.status === 'established')) return 'ended';
+    if (local) return null;
+    if (reason === 'host_gone') return 'failed';
+    if (previousActive && previousActive.role === 'outgoing') {
+        if (reason === 'rejected') return 'declined';
+        if (reason === 'busy') return 'busy';
+        return previousActive.status === 'connecting' ? 'failed' : 'no_answer';
     }
-    if (name) name.textContent = peerInfo.name;
-    if (address) {
-        address.textContent = peerInfo.address || incoming.remote_identity || '';
-        address.title = address.textContent;
+    if (previousIncoming) return previousIncoming.status === 'ringing' ? 'missed' : 'failed';
+    return null;
+}
+
+// A normal end shows Call ended for a moment, on the call screen or, while minimised, in the strip or
+// the bar; one that failed waits for Close, Message, or Call again. Desktop keeps no ended screen.
+function _voiceSetCallOutcome(outcome, call, duration) {
+    clearTimeout(_voiceScreen.endTimer);
+    _voiceScreen.ended = null;
+    _voiceScreen.localEnd = false;
+    if (!outcome || !call || !_voiceIsPhone()) return false;
+    // A normal end while minimised stays minimised: the strip or the bar says it.
+    if (outcome !== 'ended') _voiceScreen.minimised = false;
+    _voiceScreen.ended = { outcome: outcome, peer: _voiceCallPeer(call), duration: duration || '' };
+    if (outcome === 'ended') {
+        _voiceScreen.endTimer = setTimeout(function() {
+            _voiceScreen.ended = null;
+            renderVoiceUi();
+        }, VOICE_ENDED_HOLD_MS);
     }
-    if (sheet && typeof sheet.focus === 'function') {
-        sheet.setAttribute('tabindex', '-1');
+    return true;
+}
+
+function _voiceEndedStatus(ended) {
+    var word = VOICE_OUTCOMES[ended.outcome] || VOICE_OUTCOMES.ended;
+    return ended.outcome === 'ended' && ended.duration ? word + ' · ' + ended.duration : word;
+}
+
+function _voiceCallScreenModel() {
+    var active = lxstVoiceState.active;
+    var incoming = lxstVoiceState.incoming;
+    if (!active && !incoming) {
+        var ended = _voiceScreen.ended;
+        if (!ended) return null;
+        return {
+            phase: 'ended', outcome: ended.outcome, peer: ended.peer,
+            announce: VOICE_OUTCOMES[ended.outcome] || VOICE_OUTCOMES.ended, status: _voiceEndedStatus(ended)
+        };
     }
+    if (incoming && !active) {
+        var caller = _voiceCallPeer(incoming);
+        if (incoming.status === 'ringing') {
+            return { phase: 'ringing', peer: caller, status: 'Incoming call', announce: 'Incoming call', note: caller.named ? '' : VOICE_UNKNOWN_NOTE };
+        }
+        if (incoming.status === 'ending') return { phase: 'ending', peer: caller, status: 'Ending…', announce: 'Ending call' };
+        return { phase: 'connecting', peer: caller, status: 'Connecting…', announce: 'Connecting', spin: true };
+    }
+    var peer = _voiceCallPeer(active);
+    if (active.status === 'established') {
+        return { phase: 'call', peer: peer, status: _voiceCallStatusLine(active), announce: 'Connected', ptt: !!active.push_to_talk, note: active.push_to_talk ? VOICE_SLOW_NOTE : '' };
+    }
+    if (active.status === 'ending') return { phase: 'ending', peer: peer, status: 'Ending…', announce: 'Ending call' };
+    var step = _voiceStatusLabel(active.status);
+    return { phase: 'dialing', peer: peer, status: step, announce: step.replace('…', ''), spin: true };
+}
+
+// iOS: CallKit holds every call, but draws nothing over
+// an app in front, so while Ratspeak is in front this page rings the call on its own screen with Ratspeak's
+// ring. Behind or locked, CallKit rings it (the page too where CallKit cannot: China mainland, or a call it
+// turned away). The shell's word (`ios_call_ring`) still says when it was answered from CallKit or an alert,
+// and when Focus or Do Not Disturb filtered it, which rings silently. Everywhere else the page rings as before.
+var _voiceIosRing = null;
+
+function _voiceIsIos() {
+    return window.__RATSPEAK_IOS__ === true;
+}
+
+function _voiceRingIs(call) {
+    var ring = _voiceIosRing;
+    return !!(ring && call && call.link_id && ring.link_id === call.link_id) ? ring : null;
+}
+
+function _voiceInFront() {
+    return document.visibilityState === 'visible';
+}
+
+function _voicePageRings(call) {
+    if (!_voiceIsIos() || _voiceInFront()) return true;
+    var ring = _voiceRingIs(call);
+    return !!(ring && ring.by === 'page');
+}
+
+function _voiceRingAudible(call) {
+    if (!_voicePageRings(call)) return false;
+    var ring = _voiceIsIos() ? _voiceRingIs(call) : null;
+    return !(ring && ring.reason === 'filtered');
+}
+
+// iOS: a call link from Ratspeak Core's alert, before the host shows the call ({link_id, name, from,
+// answer}). A is the page's first paint for it: ringing and named, or Connecting… for Answer.
+function _voiceSeedLaunch(launch) {
+    if (!launch || typeof launch.link_id !== 'string' || !/^[0-9a-f]{32}$/.test(launch.link_id)) return false;
+    if (lxstVoiceState.active || lxstVoiceState.incoming) return false;
+    _voiceSetCallOutcome(null);
+    _voiceScreen.minimised = false;
+    lxstVoiceState.incoming = {
+        link_id: launch.link_id,
+        remote_identity: null,
+        remote_lxmf_destination: typeof launch.from === 'string' && /^[0-9a-f]{32}$/.test(launch.from) ? launch.from : null,
+        remote_name: typeof launch.name === 'string' ? launch.name : null,
+        status: launch.answer ? 'answering' : 'ringing',
+        seeded: true
+    };
+    renderVoiceUi();
+    return true;
+}
+
+// The seed ends where the host's call takes over, or when its link went without one.
+function _voiceDropSeed(linkId) {
+    var incoming = lxstVoiceState.incoming;
+    if (!incoming || !incoming.seeded || (linkId && incoming.link_id !== linkId)) return;
+    lxstVoiceState.incoming = null;
+    renderVoiceUi();
+}
+
+function _voiceReadIosLaunch() {
+    if (!_voiceIsIos()) return Promise.resolve(false);
+    return Promise.resolve(RS.invoke('ios_call_launch')).then(_voiceSeedLaunch).catch(function() { return false; });
+}
+
+// Answered from CallKit or from Ratspeak Core's alert: A opens on Connecting…, never on its ringing screen.
+function _voiceApplyIosRing() {
+    var incoming = lxstVoiceState.incoming;
+    var ring = _voiceRingIs(incoming);
+    if (ring && ring.answering && incoming.status === 'ringing') incoming.status = 'answering';
+}
+
+function _voiceReadIosRing() {
+    if (!_voiceIsIos()) return Promise.resolve();
+    return Promise.resolve(RS.invoke('ios_call_ring_state')).then(function(ring) {
+        _voiceIosRing = ring && typeof ring === 'object' && typeof ring.link_id === 'string' ? ring : null;
+        _voiceApplyIosRing();
+        renderVoiceUi();
+    }).catch(function() {});
+}
+
+function _voiceCallScreenShown(model) {
+    if (!model) return false;
+    if (model.phase === 'ringing') return _voicePageRings(lxstVoiceState.incoming);
+    return _voiceIsPhone() && !_voiceScreen.minimised;
+}
+
+// One control, as RS.kit.callBtn draws it: { act, kind, glyph, label, pressed, menu, aria, sub, disabled }.
+function _voiceControl(act, opts) {
+    opts = opts || {};
+    var live = !!(lxstVoiceState.active && lxstVoiceState.active.status === 'established');
+    var mic = _voiceHasMicrophone();
+    var call = !!_voiceCurrentCall();
+    switch (act) {
+        case 'answer': return { act: act, kind: 'answer', glyph: 'phone', label: 'Answer' };
+        case 'decline': return { act: act, kind: 'end', glyph: 'phone', label: 'Decline' };
+        case 'end': return { act: act, kind: 'end', glyph: 'phone', label: 'End', disabled: !!opts.ending };
+        case 'mute':
+            var muted = call && !!lxstVoiceState.microphoneMuted;
+            return { act: act, kind: 'toggle', glyph: 'mic-off', label: muted ? 'Muted' : 'Mute', pressed: muted, disabled: !call };
+        case 'talk':
+            var held = !!_voiceTalkHeld;
+            return { act: act, kind: 'hold', glyph: 'mic', label: held ? 'Talking' : 'Hold to talk', sub: held ? 'Release to stop' : 'Up to 10 seconds', pressed: held, disabled: !live || !mic };
+        case 'message': return { act: act, kind: 'toggle', glyph: 'message', label: 'Message' };
+        case 'close': return { act: act, kind: 'toggle', glyph: 'x', label: 'Close' };
+        case 'again': return { act: act, kind: 'answer', glyph: 'phone', label: 'Call again' };
+        case 'route':
+            // With nothing connected, a Speaker switch; with a headset, Bluetooth, or car, the output in
+            // use by name, which opens the Audio sheet. Only where the shell holds the call's route.
+            if (!_androidCallRouteBridge()) return null;
+            var current = _voiceExternalOutputs().length ? _voiceCurrentOutput() : null;
+            if (!current) {
+                return { act: 'speaker', kind: 'toggle', glyph: 'volume', label: 'Speaker', pressed: call && _voiceOnSpeaker(), disabled: !call };
+            }
+            return { act: 'route', kind: 'toggle', glyph: _voiceOutputGlyph(current.kind), label: current.name, menu: true, aria: 'Audio: ' + current.name, disabled: !call };
+    }
+    return null;
+}
+
+function _voiceCallScreenControls(model) {
+    if (model.phase === 'ringing') return { layout: 'pair', row: [_voiceControl('decline'), _voiceControl('answer')], end: null };
+    if (model.phase === 'ended') {
+        if (model.outcome === 'ended') return { layout: 'none', row: [], end: null };
+        var again = lxstVoiceState.available && model.peer.hash ? _voiceControl('again') : null;
+        return { layout: 'trio', row: [_voiceControl('close'), _voiceControl('message'), again], end: null };
+    }
+    var row = model.ptt
+        ? [_voiceControl('route'), _voiceControl('talk'), _voiceControl('message')]
+        : [_voiceControl('mute'), _voiceControl('route'), _voiceControl('message')];
+    return { layout: model.ptt ? 'trio is-ptt' : 'trio', row: row, end: _voiceControl('end', { ending: model.phase === 'ending' }) };
+}
+
+// Each slot keeps its button while its control is the same one, so focus and a held talk survive a
+// render; only its state, label, and name change in place.
+function _voiceSyncCallButtons(container, specs) {
+    specs = specs.filter(Boolean);
+    var buttons = Array.prototype.slice.call(container.children);
+    specs.forEach(function(spec, index) {
+        var key = spec.act + '|' + spec.kind + '|' + spec.glyph;
+        var btn = buttons[index];
+        if (!btn || btn.getAttribute('data-call-key') !== key) {
+            var holder = document.createElement('div');
+            holder.innerHTML = RS.kit.callBtn(spec.kind, spec.glyph, spec.label, {
+                pressed: spec.pressed, menu: spec.menu, aria: spec.aria, sub: spec.sub, disabled: spec.disabled,
+                data: { 'call-act': spec.act, 'call-key': key }
+            });
+            var next = holder.firstElementChild;
+            if (spec.act === 'talk') _voiceWireTalkButton(next);
+            var hadFocus = !!btn && document.activeElement === btn;
+            if (btn) container.insertBefore(next, btn);
+            else container.appendChild(next);
+            if (btn) btn.remove();
+            buttons[index] = next;
+            if (hadFocus) next.focus();
+            return;
+        }
+        if (spec.pressed != null) btn.setAttribute('aria-pressed', spec.pressed ? 'true' : 'false');
+        else btn.removeAttribute('aria-pressed');
+        if (spec.aria) btn.setAttribute('aria-label', spec.aria);
+        else btn.removeAttribute('aria-label');
+        btn.disabled = !!spec.disabled;
+        var lbl = btn.querySelector('.lbl');
+        var text = RS.kit.esc(spec.label) + (spec.sub ? '<small>' + RS.kit.esc(spec.sub) + '</small>' : '');
+        if (lbl && lbl.innerHTML !== text) lbl.innerHTML = text;
+    });
+    for (var i = specs.length; i < buttons.length; i++) {
+        if (buttons[i]) buttons[i].remove();
+    }
+}
+
+function _voiceRunCallAction(act, btn) {
+    switch (act) {
+        case 'answer': return _voiceAnswerCall();
+        case 'decline': return _voiceRejectCall();
+        case 'end': return _voiceHangupCall();
+        case 'mute': return _voiceToggleMute();
+        case 'speaker': return _voiceToggleSpeaker();
+        case 'route': return _voiceOpenRouteSheet(btn);
+        case 'message': return _voiceMessageCaller();
+        case 'close': return _voiceCloseCallScreen();
+        case 'again': return _voiceCallAgain();
+        case 'minimise': return _voiceMinimiseCallScreen();
+    }
+    return null;
+}
+
+function _voiceMinimiseCallScreen() {
+    _voiceScreen.minimised = true;
+    renderVoiceUi();
+}
+
+function _voiceRestoreCallScreen() {
+    if (!lxstVoiceState.active && !lxstVoiceState.incoming) return;
+    _voiceScreen.minimised = false;
+    renderVoiceUi();
+}
+
+function _voiceCloseCallScreen() {
+    clearTimeout(_voiceScreen.endTimer);
+    _voiceScreen.ended = null;
+    renderVoiceUi();
+}
+
+// Message opens the conversation, with a live call kept in its strip.
+function _voiceMessageCaller() {
+    var model = _voiceCallScreenModel();
+    var hash = model && model.peer.hash;
+    if (!hash) return;
+    if (model.phase === 'ended') {
+        clearTimeout(_voiceScreen.endTimer);
+        _voiceScreen.ended = null;
+    } else {
+        _voiceScreen.minimised = true;
+    }
+    renderVoiceUi();
+    openConversationWith(hash);
+}
+
+function _voiceCallAgain() {
+    var ended = _voiceScreen.ended;
+    if (!ended || !ended.peer.hash) return;
+    clearTimeout(_voiceScreen.endTimer);
+    _voiceScreen.ended = null;
+    _voiceStartCall(ended.peer.hash);
+}
+
+function _voiceCreateCallScreen() {
+    var screen = document.createElement('div');
+    screen.id = 'lxst-call-screen';
+    screen.className = 'call-screen';
+    screen.innerHTML =
+        '<div class="call-panel" role="dialog" aria-modal="true" aria-labelledby="lxst-call-name" tabindex="-1">' +
+            '<div class="call-top"></div>' +
+            '<div class="call-who"></div>' +
+            '<div class="call-foot"><div class="call-row"></div><div class="call-end"></div></div>' +
+            '<p class="ui-sr" role="status" aria-live="polite" id="lxst-call-announce"></p>' +
+        '</div>';
+    var panel = screen.firstElementChild;
+    panel.addEventListener('click', function(e) {
+        var btn = e.target && e.target.closest ? e.target.closest('[data-call-act]') : null;
+        if (!btn || btn.disabled) return;
+        e.preventDefault();
+        _voiceBlockMobileNavigation(280);
+        _voiceRunCallAction(btn.getAttribute('data-call-act'), btn);
+    });
+    panel.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            // Escape declines a ringing call, as before; otherwise it minimises.
+            e.stopPropagation();
+            var phase = screen.getAttribute('data-call-phase');
+            if (phase === 'ringing') _voiceRejectCall();
+            else if (phase === 'ended') _voiceCloseCallScreen();
+            else if (screen.querySelector('[data-call-act="minimise"]')) _voiceMinimiseCallScreen();
+        } else if (e.key === 'Tab') {
+            var items = Array.prototype.filter.call(panel.querySelectorAll('button:not([disabled])'), function(el) { return el.offsetParent !== null; });
+            if (!items.length) return;
+            var first = items[0], last = items[items.length - 1];
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+    });
+    return screen;
+}
+
+// One polite region says each change of state (the screen's own while it shows, since it is modal);
+// the running timer is never live.
+function _voiceAnnounce(model) {
+    var text = model ? model.announce : '';
+    if (_voiceScreen.announced === text) return;
+    _voiceScreen.announced = text;
+    if (!text) return;
+    var region = document.getElementById('lxst-call-announce') || document.getElementById('lxst-call-status-live');
+    if (region) region.textContent = text;
+}
+
+// The face, status, and controls of a call: the call screen's, and desktop Calls' detail area.
+function _voiceFillCallPanel(panel, model, nameId) {
+    var peer = model.peer;
+    var who = panel.querySelector('.call-who');
+    var whoHtml = RS.kit.avatar(peer.avatar, 112) +
+        '<h1 class="call-name" id="' + nameId + '">' + RS.kit.esc(peer.name) + '</h1>' +
+        '<p class="call-status">' + (model.spin ? '<span class="ui-spin ui-spin--ring" aria-hidden="true"></span>' : '') +
+            '<span class="call-status-text">' + RS.kit.esc(model.status) + '</span></p>' +
+        (peer.address ? '<span class="ui-hash call-addr" dir="ltr">' + RS.kit.esc(peer.address) + '</span>' : '') +
+        (model.note ? '<p class="call-note">' + RS.kit.esc(model.note) + '</p>' : '');
+    if (who.getAttribute('data-html') !== whoHtml) {
+        who.setAttribute('data-html', whoHtml);
+        RS.kit.morph(who, whoHtml);
+    }
+    var controls = _voiceCallScreenControls(model);
+    var row = panel.querySelector('.call-row');
+    row.className = 'call-row call-' + controls.layout;
+    _voiceSyncCallButtons(row, controls.row);
+    _voiceSyncCallButtons(panel.querySelector('.call-end'), controls.end ? [controls.end] : []);
+}
+
+// Desktop Calls: its detail area is the call from dialling to how it ended (a ringing call is the
+// dialog's), and No active call (calls.js) otherwise.
+function _voiceRenderCallsLive() {
+    var live = document.getElementById('calls-live');
+    if (!live) return;
+    var idle = document.getElementById('calls-idle');
+    var model = _voiceIsPhone() ? null : _voiceCallScreenModel();
+    var shown = !!model && model.phase !== 'ringing';
+    live.hidden = !shown;
+    if (idle) idle.hidden = shown;
+    if (!shown) return;
+    if (!live.firstElementChild) {
+        live.innerHTML = '<div class="call-who"></div><div class="call-foot"><div class="call-row"></div><div class="call-end"></div></div>';
+        live.setAttribute('aria-labelledby', 'calls-live-name');
+    }
+    live.setAttribute('data-call-phase', model.phase);
+    _voiceFillCallPanel(live, model, 'calls-live-name');
+}
+
+// Desktop, away from Calls and any conversation (whose strip shows it): the call in the sidebar,
+// above you. It opens Calls.
+function _voiceSyncSidebarCall() {
+    var side = document.getElementById('lxst-call-side');
+    if (!side || side.hidden) return;
+    var view = typeof currentView !== 'undefined' ? currentView : '';
+    if (_voiceIsPhone() || view === 'calls' || (view === 'message' && lxmfActiveContact)) side.hidden = true;
+}
+
+function _voiceRenderCallScreen() {
+    var model = _voiceCallScreenModel();
+    var screen = document.getElementById('lxst-call-screen');
+    var shown = _voiceCallScreenShown(model);
+    document.body.classList.toggle('call-screen-open', shown);
+    if (!shown) {
+        if (screen) {
+            var inside = screen.contains(document.activeElement);
+            screen.remove();
+            var opener = _voiceScreen.opener;
+            _voiceScreen.opener = null;
+            if (inside && opener && opener.isConnected && typeof opener.focus === 'function') {
+                try { opener.focus({ preventScroll: true }); } catch (_) {}
+            }
+        }
+        _voiceAnnounce(model);
+        return;
+    }
+    var phone = _voiceIsPhone();
+    var created = !screen;
+    if (created) {
+        _voiceScreen.opener = document.activeElement;
+        screen = _voiceCreateCallScreen();
+        document.body.appendChild(screen);
+    }
+    var panel = screen.firstElementChild;
+    screen.classList.toggle('call-screen--dialog', !phone);
+    // iOS: a ringing call opened from an alert shows before the host attaches, so above its gate.
+    screen.classList.toggle('is-over-gate', _voiceIsIos() && !!lxstVoiceState.incoming && !lxstVoiceState.active);
+    screen.setAttribute('data-call-phase', model.phase);
+
+    var top = panel.querySelector('.call-top');
+    var minimise = phone && model.phase !== 'ringing' && model.phase !== 'ended';
+    var topHtml = minimise
+        ? '<button type="button" class="ui-icon-btn" data-call-act="minimise" aria-label="Back to Ratspeak" title="Back to Ratspeak">' + RS.kit.icon('chevron-down') + '</button>'
+        : '';
+    RS.kit.morph(top, topHtml);
+
+    _voiceFillCallPanel(panel, model, 'lxst-call-name');
+
+    _voiceAnnounce(model);
+    if (created) {
+        try { panel.focus({ preventScroll: true }); } catch (_) {}
+    }
+}
+
+if (window.matchMedia) {
+    var _voicePhoneQuery = window.matchMedia('(max-width: 768px)');
+    if (_voicePhoneQuery && typeof _voicePhoneQuery.addEventListener === 'function') {
+        _voicePhoneQuery.addEventListener('change', function() { renderVoiceUi(); });
+    }
+}
+
+// The call on screen is over at the host: its end, the call service stopping, or a hang-up that found
+// no call. Says how it ended and clears it; whether the no-answer cue plays.
+function _voiceCallGone(previousActive, previousIncoming, linkId, reason) {
+    var local = _voiceScreen.localEnd;
+    var connected = !!lxstVoiceState.establishedAtMs && !!previousActive &&
+        (!linkId || lxstVoiceState.establishedLinkId === linkId);
+    var outcome = _voiceCallOutcome(previousActive, previousIncoming, reason, local, connected);
+    // A call CallKit rang ends where it rang: Ratspeak Core's missed alert and Calls say it.
+    if (outcome === 'missed' && !_voicePageRings(previousIncoming)) outcome = null;
+    _voiceSetCallOutcome(
+        outcome,
+        previousActive || previousIncoming,
+        connected ? _voiceDurationLabel() : ''
+    );
+    _voiceAnswerToken++;
+    _voiceCancelPendingDial();
+    var cue = !!(previousActive
+        && previousActive.role === 'outgoing'
+        && previousActive.status !== 'established'
+        && !reason
+        && !local
+        && Date.now() > _voiceSuppressNoAnswerCueUntil);
+    lxstVoiceState.active = null;
+    lxstVoiceState.incoming = null;
+    lxstVoiceState.audioRunning = false;
+    lxstVoiceState.audioMicrophone = false;
+    lxstVoiceState.audioSpeaker = false;
+    _voiceReleaseNativeCallRoutePrime();
+    _voiceResetCallControls();
+    lxstVoiceState.lastAudioWarningKey = null;
+    lxstVoiceState.lastDialHash = null;
+    lxstVoiceState.establishedAtMs = null;
+    lxstVoiceState.establishedLinkId = null;
+    _voiceTrackEstablished(null);
+    return cue;
 }
 
 function _voiceHandleUpdate(data) {
     if (!data || typeof data !== 'object') return;
     var previousActive = lxstVoiceState.active;
+    var previousIncoming = lxstVoiceState.incoming;
     var shouldPlayNoAnswerCue = false;
     if (data.type === 'service') {
         lxstVoiceState.available = true;
         lxstVoiceState.running = !!data.running;
         if (!lxstVoiceState.running) {
+            // The call service's calls end with it.
+            if (previousActive || previousIncoming) shouldPlayNoAnswerCue = _voiceCallGone(previousActive, previousIncoming, null, null);
             lxstVoiceState.audioRunning = false;
             lxstVoiceState.audioMicrophone = false;
             lxstVoiceState.audioSpeaker = false;
@@ -988,11 +2030,20 @@ function _voiceHandleUpdate(data) {
             _voiceResetCallControls();
         }
     } else if (data.type === 'incoming') {
-        if (!_voiceIncomingIsExact(data.link_id)) {
+        if (_voiceIncomingIsExact(data.link_id) && lxstVoiceState.incoming.seeded) {
+            var seeded = lxstVoiceState.incoming;
+            seeded.remote_identity = data.remote_identity;
+            seeded.remote_lxmf_destination = data.remote_lxmf_destination || seeded.remote_lxmf_destination;
+            seeded.remote_name = data.remote_name || seeded.remote_name;
+            delete seeded.seeded;
+        } else if (!_voiceIncomingIsExact(data.link_id)) {
+            _voiceSetCallOutcome(null);
+            _voiceScreen.minimised = false;
             lxstVoiceState.incoming = {
                 link_id: data.link_id,
                 remote_identity: data.remote_identity,
                 remote_lxmf_destination: data.remote_lxmf_destination || null,
+                remote_name: data.remote_name || null,
                 status: 'ringing'
             };
         }
@@ -1018,8 +2069,15 @@ function _voiceHandleUpdate(data) {
         _voiceTrackEstablished(lxstVoiceState.active);
     } else if (data.type === 'snapshot') {
         var snapshotCall = data.active_call || null;
+        // No call at the host while this person ends one here: it is over.
+        if (!snapshotCall && _voiceScreen.localEnd && (previousActive || previousIncoming)) {
+            shouldPlayNoAnswerCue = _voiceCallGone(previousActive, previousIncoming, null, null);
+        }
         if (snapshotCall && snapshotCall.role === 'incoming' && snapshotCall.status !== 'established') {
-            lxstVoiceState.incoming = snapshotCall;
+            // An answer already under way stays on Connecting… until the host says more.
+            var answering = previousIncoming && previousIncoming.link_id === snapshotCall.link_id &&
+                previousIncoming.status === 'answering' && snapshotCall.status === 'ringing';
+            lxstVoiceState.incoming = answering ? Object.assign({}, snapshotCall, { status: 'answering' }) : snapshotCall;
             lxstVoiceState.active = null;
             _voiceTrackEstablished(null);
         } else {
@@ -1036,10 +2094,15 @@ function _voiceHandleUpdate(data) {
         lxstVoiceState.audioMicrophone = !!(data.audio && data.audio.microphone);
         lxstVoiceState.audioSpeaker = !!(data.audio && data.audio.speaker);
         if (data.audio && typeof data.audio.microphone_muted === 'boolean') {
-            lxstVoiceState.microphoneMuted = data.audio.microphone_muted;
+            _voiceAdoptMuted(data.audio.microphone_muted);
         }
     } else if (data.type === 'outgoing_failed') {
         var failedMessage = data.message || 'Call could not be connected';
+        // A dial this page already ended (its deadline, or End) says nothing more.
+        if (!previousActive && failedMessage === 'cancelled') return;
+        var failedShown = failedMessage !== 'cancelled' &&
+            _voiceSetCallOutcome('failed', previousActive || { remote_lxmf_destination: data.remote_lxmf_destination, remote_identity: data.remote_identity, role: 'outgoing' }, '');
+        if (failedMessage === 'cancelled') _voiceSetCallOutcome(null);
         lxstVoiceState.active = null;
         lxstVoiceState.incoming = null;
         lxstVoiceState.audioRunning = false;
@@ -1054,14 +2117,15 @@ function _voiceHandleUpdate(data) {
         _voiceTrackEstablished(null);
         if (failedMessage !== 'cancelled') {
             lxstVoiceState.lastError = failedMessage;
-            _voiceNotify(failedMessage);
+            // A phone's call screen says it; elsewhere a toast does, never in the host's words.
+            if (!failedShown) _voiceNotify('Couldn’t start the call');
         }
     } else if (data.type === 'audio') {
         lxstVoiceState.audioRunning = !!data.running;
         lxstVoiceState.audioMicrophone = !!data.microphone;
         lxstVoiceState.audioSpeaker = !!data.speaker;
         if (typeof data.microphone_muted === 'boolean') {
-            lxstVoiceState.microphoneMuted = data.microphone_muted;
+            _voiceAdoptMuted(data.microphone_muted);
         }
         if (lxstVoiceState.audioMicrophone && lxstVoiceState.audioSpeaker) {
             lxstVoiceState.lastAudioWarningKey = null;
@@ -1082,35 +2146,20 @@ function _voiceHandleUpdate(data) {
         }
     } else if (data.type === 'audio_control') {
         if (typeof data.microphone_muted === 'boolean') {
-            lxstVoiceState.microphoneMuted = data.microphone_muted;
+            _voiceAdoptMuted(data.microphone_muted);
         }
     } else if (data.type === 'terminated') {
         var terminatedMatches = (!data.link_id) ||
             (lxstVoiceState.active && lxstVoiceState.active.link_id === data.link_id) ||
             (lxstVoiceState.incoming && lxstVoiceState.incoming.link_id === data.link_id);
         if (!terminatedMatches) return;
-        _voiceAnswerToken++;
-        shouldPlayNoAnswerCue = !!(previousActive
-            && previousActive.role === 'outgoing'
-            && previousActive.status !== 'established'
-            && !data.reason
-            && Date.now() > _voiceSuppressNoAnswerCueUntil);
-        lxstVoiceState.active = null;
-        lxstVoiceState.incoming = null;
-        lxstVoiceState.audioRunning = false;
-        lxstVoiceState.audioMicrophone = false;
-        lxstVoiceState.audioSpeaker = false;
-        _voiceReleaseNativeCallRoutePrime();
-        _voiceResetCallControls();
-        lxstVoiceState.lastAudioWarningKey = null;
-        lxstVoiceState.lastDialHash = null;
-        lxstVoiceState.establishedAtMs = null;
-        lxstVoiceState.establishedLinkId = null;
-        _voiceTrackEstablished(null);
+        shouldPlayNoAnswerCue = _voiceCallGone(previousActive, previousIncoming, data.link_id || null, data.reason || null);
     } else if (data.type === 'error') {
+        // Kept for diagnostics only: a call's trouble shows on its status line, never as a toast.
         lxstVoiceState.lastError = data.message || 'Voice call error';
-        _voiceNotify(lxstVoiceState.lastError);
+        window.RS.diag('warn', '[lxst] call error:', lxstVoiceState.lastError);
     }
+    _voiceApplyIosRing();
     renderVoiceUi();
     if (shouldPlayNoAnswerCue) _voicePlayNoAnswerCue();
 }
@@ -1122,6 +2171,7 @@ function normalizeContactRecord(c) {
     hash = _canonicalConversationHash(hash);
     if (!hash) return null;
     var services = Array.isArray(c.services) ? c.services.slice() : [];
+    var caps = Array.isArray(c.caps) ? c.caps.slice() : [];
     return {
         hash: hash,
         display_name: c.display_name || '',
@@ -1130,7 +2180,13 @@ function normalizeContactRecord(c) {
         first_seen: c.first_seen,
         last_seen: c.last_seen,
         services: services,
-        supports_ratspeak: services.indexOf('ratspeak.client') !== -1
+        supports_ratspeak: services.indexOf('ratspeak.client') !== -1,
+        // Unknown kinds read as person; the raw value is kept.
+        kind: c.kind || 'person',
+        caps: caps,
+        is_rsnode: c.kind === 'device' && caps.indexOf('rsnode') !== -1,
+        // Its card says it takes updates; an rsNode without that cap proves it with a fresh status.
+        can_update: c.kind === 'device' && (caps.indexOf('rsnode.update') !== -1 || caps.indexOf('rsnode') !== -1)
     };
 }
 
@@ -1144,190 +2200,34 @@ function normalizeContactList(data) {
     return contacts;
 }
 
-function _lxmfMessageScrollStateFor(container) {
-    var state = _lxmfMessageScrollStates.get(container);
-    if (!state) {
-        state = {
-            scrollTop: container ? container.scrollTop : 0,
-            lastUserScrollUpAt: 0,
-            programmaticScrollUntil: 0,
-            settleToken: 0,
-            followLatest: _lxmfMessagesNearBottom(container)
-        };
-        _lxmfMessageScrollStates.set(container, state);
-    }
-    return state;
+function _lxmfRenderedImageKey(img) {
+    var bubble = img.closest('.msg-bubble[data-msg-id]');
+    if (!bubble) return null;
+    return JSON.stringify([bubble.getAttribute('data-msg-id'),
+        img.getAttribute('data-stored-name') || img.getAttribute('src')]);
 }
 
-function _lxmfMessageBottomGap(container) {
-    if (!container) return 0;
-    return Math.max(0, container.scrollHeight - container.clientHeight - container.scrollTop);
-}
-
-function _lxmfMessagesNearBottom(container) {
-    if (!container) return true;
-    return _lxmfMessageBottomGap(container) <= 160;
-}
-
-function _wireLxmfMessageScroll(container) {
-    if (!container || container._lxmfScrollAttached) return;
-    container._lxmfScrollAttached = true;
-    var state = _lxmfMessageScrollStateFor(container);
-    state.scrollTop = container.scrollTop;
-    state.followLatest = _lxmfMessagesNearBottom(container);
-    // A real touch takes ownership from any post-render settle callbacks.
-    // Without this, Android can begin a history pan while an optimistic send
-    // still has delayed bottom pins queued, making the transcript appear
-    // frozen as those callbacks repeatedly pull it back to the latest edge.
-    container.addEventListener('touchstart', function() {
-        state.settleToken++;
-        state.programmaticScrollUntil = 0;
-        state.scrollTop = container.scrollTop;
-    }, { passive: true });
-    container.addEventListener('scroll', function() {
-        var now = Date.now();
-        var currentTop = container.scrollTop;
-        if (now >= state.programmaticScrollUntil && currentTop < state.scrollTop - 2) {
-            state.lastUserScrollUpAt = now;
-            state.followLatest = false;
-        }
-        if (_lxmfMessagesNearBottom(container)) {
-            state.lastUserScrollUpAt = 0;
-            state.followLatest = true;
-        }
-        state.scrollTop = currentTop;
-    }, { passive: true });
-    container.addEventListener('wheel', function(e) {
-        if (e.deltaY < -1) {
-            state.settleToken++;
-            state.programmaticScrollUntil = 0;
-            state.lastUserScrollUpAt = Date.now();
-            state.followLatest = false;
-        }
-    }, { passive: true });
-}
-
-function _setLxmfMessageScrollTop(container, top) {
-    if (!container) return;
-    var state = _lxmfMessageScrollStateFor(container);
-    state.programmaticScrollUntil = Date.now() + 150;
-    container.scrollTop = top;
-    state.scrollTop = container.scrollTop;
-}
-
-function _scheduleLxmfScrollToBottom(container) {
-    if (!container) return;
-    var state = _lxmfMessageScrollStateFor(container);
-    state.followLatest = true;
-    var token = ++state.settleToken;
-    function pin() {
-        if (token !== state.settleToken || !container.isConnected) return;
-        _setLxmfMessageScrollTop(container, container.scrollHeight);
-    }
-    pin();
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(pin);
-    [40, 140, 360].forEach(function(delay) {
-        setTimeout(pin, delay);
+function _captureLxmfRenderedImages(container) {
+    var images = new Map();
+    container.querySelectorAll('img.msg-img').forEach(function(img) {
+        if (!img.complete || !img.naturalWidth) return;
+        var name = img.getAttribute('data-stored-name');
+        // Respect cache retirement/memory pressure; do not keep an evicted URL
+        // alive just because the previous render still displays it.
+        if (name && _getImageBlobUrl(name) !== img.getAttribute('src')) return;
+        var key = _lxmfRenderedImageKey(img);
+        if (key) images.set(key, img);
     });
+    return images;
 }
 
-function _compensateImageLoadScroll(container, img, before) {
-    if (!container || !img || !before) return;
-    if (!container.isConnected) return;
-    var afterHeight = container.scrollHeight;
-    var delta = afterHeight - before.scrollHeight;
-    if (Math.abs(delta) < 1) return;
-    var containerRect = container.getBoundingClientRect();
-    // If an older image above the viewport gains height, preserve the user's
-    // current reading position by moving the scroll offset by the exact delta.
-    if (before.imgTop < containerRect.top + 8) {
-        _setLxmfMessageScrollTop(container, container.scrollTop + delta);
-    }
-}
-
-function _captureLxmfMessageScrollState(container) {
-    var controller = container ? _lxmfMessageScrollStateFor(container) : null;
-    var nearBottom = _lxmfMessagesNearBottom(container);
-    if (controller && nearBottom) {
-        controller.followLatest = true;
-        controller.lastUserScrollUpAt = 0;
-    }
-    return {
-        scrollTop: container ? container.scrollTop : 0,
-        scrollHeight: container ? container.scrollHeight : 0,
-        nearBottom: nearBottom,
-        followLatest: controller ? controller.followLatest && nearBottom : nearBottom,
-    };
-}
-
-function _restoreLxmfMessageScroll(container, state) {
-    if (!container || !state) return;
-    var controller = _lxmfMessageScrollStateFor(container);
-    controller.settleToken++;
-    controller.followLatest = !!state.followLatest;
-    var maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
-    _setLxmfMessageScrollTop(container, Math.min(maxScroll, Math.max(0, state.scrollTop)));
-}
-
-function _lxmfShouldFollowLatest(container) {
-    if (!container) return true;
-    var state = _lxmfMessageScrollStateFor(container);
-    if (_lxmfMessagesNearBottom(container)) {
-        state.followLatest = true;
-        state.lastUserScrollUpAt = 0;
-    }
-    return state.followLatest;
-}
-
-function _applyLxmfMessageScrollAfterRender(container, state, options) {
-    options = options || {};
-    var shouldFollow = !!(state && state.followLatest && state.nearBottom);
-    var shouldPin = !!options.forceScrollBottom ||
-        (!!options.stickToBottom && shouldFollow) ||
-        (!options.preserveScroll && shouldFollow);
-
-    if (shouldPin) {
-        _scheduleLxmfScrollToBottom(container);
-    } else {
-        _restoreLxmfMessageScroll(container, state);
-    }
-    return shouldPin;
-}
-
-// Direct Messages owns the established follow-latest policy. Export those
-// exact functions so Channels and keyboard viewport handling reuse it instead
-// of maintaining another scroll state machine.
-RS.chatScroll = RS.chatScroll || {};
-RS.chatScroll.wire = _wireLxmfMessageScroll;
-RS.chatScroll.capture = _captureLxmfMessageScrollState;
-RS.chatScroll.applyAfterRender = _applyLxmfMessageScrollAfterRender;
-RS.chatScroll.pinToBottom = _scheduleLxmfScrollToBottom;
-RS.chatScroll.restore = _restoreLxmfMessageScroll;
-RS.chatScroll.setTop = _setLxmfMessageScrollTop;
-RS.chatScroll.nearBottom = _lxmfMessagesNearBottom;
-RS.chatScroll.isFollowing = _lxmfShouldFollowLatest;
-
-function _watchLxmfImagesForBottomPin(container, shouldPin) {
-    if (!container) return;
-    container.querySelectorAll('img').forEach(function(img) {
-        if (img.complete && img.naturalWidth) return;
-        var before = {
-            scrollHeight: container.scrollHeight,
-            imgTop: img.getBoundingClientRect().top
-        };
-        img.addEventListener('load', function() {
-            if (shouldPin && _lxmfShouldFollowLatest(container)) {
-                _scheduleLxmfScrollToBottom(container);
-                return;
-            }
-            if (typeof requestAnimationFrame === 'function') {
-                requestAnimationFrame(function() {
-                    _compensateImageLoadScroll(container, img, before);
-                });
-            } else {
-                _compensateImageLoadScroll(container, img, before);
-            }
-        }, { once: true });
+function _restoreLxmfRenderedImages(container, images) {
+    container.querySelectorAll('img.msg-img').forEach(function(img) {
+        var key = _lxmfRenderedImageKey(img);
+        var previous = key && images.get(key);
+        if (!previous) return;
+        images.delete(key);
+        img.replaceWith(previous);
     });
 }
 
@@ -1349,78 +2249,35 @@ function _peerInfo(hash) {
     return null;
 }
 
-function _peerRouteLabel(peer) {
-    if (!peer) return 'No current path';
-    if (peer.route_label) return peer.route_label;
-    if (peer.hops !== null && peer.hops !== undefined) {
-        return peer.hops === 0 ? 'Direct' : peer.hops + ' hop' + (peer.hops !== 1 ? 's' : '');
-    }
-    return peer.in_path ? 'Available' : 'No current path';
+// The chat header's line under the name: a named peer's short address, then when they were last heard.
+// Only when they were last heard: the address lives in the conversation's details.
+function _peerHeaderStatusHtml(peer) {
+    return peer && peer.last_seen ? escapeHtml(RS.kit.time.lastHeard(peer.last_seen)) : 'Not heard yet';
 }
 
-function _peerActivityLabel(peer) {
-    if (!peer) return 'Never seen';
-    return peer.activity_label || 'Never seen';
-}
-
-function _peerPresenceClass(peer) {
-    var status = peer && peer.status ? peer.status : 'unknown';
-    if (status === 'reachable' || status === 'direct') return 'online';
-    if (status === 'stale') return 'stale';
-    return 'offline';
-}
-
-function _peerHeaderStatus(peer) {
-    if (!peer) return '';
-    var status = peer.status || 'unknown';
-    var activity = (status === 'reachable' || status === 'direct') ? 'Seen recently' : _peerActivityLabel(peer);
-    var profileStatus = typeof ratspeakProfileStatusText === 'function'
-        ? ratspeakProfileStatusText(peer)
-        : (ratspeakSupportsFeatures(peer) ? (peer.profile_status || '') : '');
-    return profileStatus ? (activity + ' \u00b7 ' + profileStatus) : activity;
+// Avatar 40 with presence: active or seen recently; nothing for older.
+function _chatHeaderAvatarHtml(hash, peer) {
+    var tier = peer && peer.last_seen ? RS.kit.presenceFor(peer.last_seen) : 'older';
+    var html = RS.kit.avatar(hash, 40, tier === 'older' ? null : tier, peer && peer.last_seen);
+    return html.replace(/^<span class="ui-avatar ui-avatar--40">/, '').replace(/<\/span>$/, '');
 }
 
 function _applyChatHeaderPresence() {
-    var statusEl = document.getElementById('lxmf-chat-header-status');
-    var avatarEl = document.getElementById('lxmf-contact-avatar');
     if (!lxmfActiveContact) return;
-    var peer = (typeof _peerInfo === 'function') ? _peerInfo(lxmfActiveContact) : null;
-    var statusText = (typeof _peerHeaderStatus === 'function') ? _peerHeaderStatus(peer) : '';
-    var presenceClass = _peerPresenceClass(peer);
-    var hasProfileStatus = !!(typeof ratspeakProfileStatusText === 'function'
-        ? ratspeakProfileStatusText(peer)
-        : (peer && ratspeakSupportsFeatures(peer) && peer.profile_status));
-    var title = statusText || 'Never seen';
-    if (peer && peer.route_label) title += ' - ' + peer.route_label;
+    var peer = _peerInfo(lxmfActiveContact);
+    var statusEl = document.getElementById('lxmf-chat-header-status');
     if (statusEl) {
-        statusEl.textContent = statusText;
-        statusEl.style.display = statusText ? '' : 'none';
-        statusEl.className = 'lxmf-chat-header-status' +
-            (!hasProfileStatus && presenceClass === 'online' ? ' is-online' : (!hasProfileStatus && presenceClass === 'stale' ? ' is-stale' : ''));
-        statusEl.title = title;
+        var statusHtml = _peerHeaderStatusHtml(peer);
+        if (statusEl.innerHTML !== statusHtml) statusEl.innerHTML = statusHtml;
     }
+    var avatarEl = document.getElementById('lxmf-contact-avatar');
     if (avatarEl) {
-        avatarEl.className = 'lxmf-chat-header-avatar' +
-            (presenceClass === 'online' || presenceClass === 'stale' ? ' ' + presenceClass : '');
-        avatarEl.title = title;
+        var avatarHtml = _chatHeaderAvatarHtml(lxmfActiveContact, peer);
+        if (avatarEl._rsAvatar !== avatarHtml) {
+            avatarEl._rsAvatar = avatarHtml;
+            avatarEl.innerHTML = avatarHtml;
+        }
     }
-}
-
-function _peerLastHeardLabel(peer) {
-    if (typeof formatLastHeard === 'function') return formatLastHeard(peer ? peer.last_seen : null);
-    if (peer && peer.last_seen) return prettyTime((Date.now() / 1000) - peer.last_seen) + ' ago';
-    return 'No activity yet';
-}
-
-function _peerFirstHeardLabel(peer) {
-    if (!peer || !peer.first_seen) return '\u2014';
-    if (typeof formatLastHeard === 'function') return formatLastHeard(peer.first_seen);
-    return prettyTime((Date.now() / 1000) - peer.first_seen) + ' ago';
-}
-
-function _peerPathAgeLabel(peer) {
-    if (!peer || !peer.in_path || peer.path_age === null || peer.path_age === undefined) return '\u2014';
-    return prettyTime(peer.path_age) + ' ago';
 }
 
 function _lookupContactRecord(hash) {
@@ -1438,6 +2295,14 @@ function _hashFallbackName(hash) {
 }
 
 function _conversationNameInfo(hash, payloadName, isContact) {
+    // Callers without the row (the chat header, intro, calls) get the name the list shows.
+    if (payloadName == null) {
+        var payload = _conversationPayloadForHash(hash);
+        if (payload) {
+            payloadName = payload.display_name;
+            isContact = isContact || !!payload.is_contact;
+        }
+    }
     var name = typeof payloadName === 'string' ? payloadName.trim() : '';
     if (name) return { name: name, isHash: false };
 
@@ -1462,60 +2327,37 @@ function _conversationPayloadForHash(hash) {
 }
 
 function _refreshRenderedConversationNames() {
-    document.querySelectorAll('.conv-row[data-hash]').forEach(function(row) {
+    document.querySelectorAll('.msg-conv-row[data-hash]').forEach(function(row) {
         var hash = row.dataset.hash;
-        var nameEl = row.querySelector('.conv-name');
-        if (!hash || !nameEl) return;
+        var titleEl = row.querySelector('.ui-row-title');
+        if (!hash || !titleEl) return;
         var payload = _conversationPayloadForHash(hash);
         var info = _conversationNameInfo(
             hash,
             payload ? payload.display_name : null,
             payload ? payload.is_contact : false
         );
-        nameEl.innerHTML = ratspeakDisplayNameHtml(info.name, hash);
-        nameEl.classList.toggle('is-hash', !!info.isHash);
-        nameEl.title = info.isHash ? hash : '';
+        var html = info.isHash
+            ? '<span class="msg-title-hash" title="' + escapeHtml(RS.kit.hash.text(hash, 'full')) + '">' + escapeHtml(info.name) + '</span>'
+            : ratspeakDisplayNameHtml(info.name, hash);
+        if (titleEl.innerHTML !== html) titleEl.innerHTML = html;
     });
 
-    if (lxmfActiveContact) {
-        var activeInfo = _conversationNameInfo(lxmfActiveContact, null, false);
-        var headerName = document.getElementById('lxmf-chat-header-name');
-        if (headerName) headerName.innerHTML = ratspeakDisplayNameHtml(activeInfo.name, lxmfActiveContact);
-        var emptyName = document.querySelector('.lxmf-empty-conv-name');
-        if (emptyName) emptyName.innerHTML = ratspeakDisplayNameHtml(activeInfo.name, lxmfActiveContact);
-    }
+    if (lxmfActiveContact) _renderChatHeaderName();
 }
 
 function _refreshRenderedConversationPresence() {
-    document.querySelectorAll('.conv-row[data-hash]').forEach(function(row) {
+    document.querySelectorAll('.msg-conv-row[data-hash]').forEach(function(row) {
         var hash = row.dataset.hash;
-        var dot = row.querySelector('.conv-status-dot');
-        if (!hash || !dot) return;
-        var peer = _peerInfo(hash);
-        dot.className = 'conv-status-dot ' + _peerPresenceClass(peer);
-        if (peer) dot.title = (peer.activity_label || 'Never seen') + ' - ' + (peer.route_label || 'No current path');
-        else dot.title = 'Never seen';
+        var avatar = row.querySelector('.ui-avatar');
+        if (!hash || !avatar) return;
+        var presence = _conversationPresence(hash);
+        var key = presence.tier || '';
+        if ((row.getAttribute('data-presence') || '') === key) return;
+        row.setAttribute('data-presence', key);
+        avatar.outerHTML = RS.kit.avatar(hash, 'row', presence.tier, presence.heard);
     });
     _applyChatHeaderPresence();
-}
-
-function _peerViaLabel(peer) {
-    if (!peer || !peer.in_path) return '\u2014';
-    if (typeof formatVia === 'function') return formatVia(peer.via);
-    return peer.via || 'direct';
-}
-
-function _peerCompactIfaceLabel(iface) {
-    if (!iface) return null;
-    var s = String(iface).toLowerCase();
-    if (s.indexOf('ble_peer') >= 0 || s.indexOf('ble mesh') >= 0 || s.indexOf('bluetooth peer') >= 0) return 'BLE';
-    return null;
-}
-
-function _peerInterfaceLabel(peer) {
-    if (!peer || !peer.iface) return '\u2014';
-    var label = _peerCompactIfaceLabel(peer.iface) || peer.iface;
-    return label + (peer.iface_is_live ? '' : ' (last known)');
 }
 
 function _deliveryPrefOrAuto(method) {
@@ -1564,94 +2406,255 @@ function _splitTrailingUrlPunctuation(raw) {
     return { url: url, trailing: trailing };
 }
 
+var RS_PAPER_LINK_RE = /lxm:\/\/[A-Za-z0-9_-]+/ig;
+var RS_QR_GLYPH_PATHS = '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M19 14h2"/><path d="M14 21h7v-2"/><path d="M19 17h2"/>';
+var RS_PAPER_LINK_GLYPH = '<svg class="rs-paper-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + RS_QR_GLYPH_PATHS + '</svg>';
+
+// The href is regex-limited to base64url, so it needs no escaping.
+function _paperLinkHtml(href) {
+    return '<a class="rs-message-link rs-paper-link" href="#" data-url="' + href +
+        '" rel="noopener noreferrer">' + RS_PAPER_LINK_GLYPH + '<span>Paper message</span></a>';
+}
+
+function _messageLinkRanges(text) {
+    var value = String(text || '');
+    var ranges = [];
+    var paper = [];
+    value.replace(RS_PAPER_LINK_RE, function(match, offset) {
+        if (offset > 0 && /[A-Za-z0-9]/.test(value.charAt(offset - 1))) return match;
+        paper.push({ start: offset, end: offset + match.length, href: match, paper: true, html: _paperLinkHtml(match) });
+        return match;
+    });
+    value.replace(RS_LINK_RE, function(match, schemeUrl, bareUrl, offset) {
+        var prev = offset > 0 ? value.charAt(offset - 1) : '';
+        if (prev === '@') return match;
+        var label = _splitTrailingUrlPunctuation(match).url;
+        if (!label) return match;
+        var end = offset + label.length;
+        if (paper.some(function(p) { return offset < p.end && end > p.start; })) return match;
+        ranges.push({
+            start: offset,
+            end: end,
+            href: /^https?:\/\//i.test(label) ? label : 'https://' + label,
+        });
+        return match;
+    });
+    if (!paper.length) return ranges;
+    return ranges.concat(paper).sort(function(a, b) { return a.start - b.start; });
+}
+
 function linkifyMessageText(text) {
     var value = String(text || '');
     if (!value) return '';
     var out = '';
     var last = 0;
-    value.replace(RS_LINK_RE, function(match, schemeUrl, bareUrl, offset) {
-        var prev = offset > 0 ? value.charAt(offset - 1) : '';
-        if (prev === '@') return match;
-        out += escapeHtml(value.slice(last, offset));
-        var split = _splitTrailingUrlPunctuation(match);
-        var label = split.url;
-        var href = /^https?:\/\//i.test(label) ? label : 'https://' + label;
-        out += '<a class="rs-message-link" href="' + escapeHtml(href) +
-            '" data-url="' + escapeHtml(href) + '" rel="noopener noreferrer">' +
-            escapeHtml(label) + '</a>' + escapeHtml(split.trailing);
-        last = offset + match.length;
-        return match;
+    _messageLinkRanges(value).forEach(function(range) {
+        var label = value.slice(range.start, range.end);
+        out += escapeHtml(value.slice(last, range.start));
+        if (range.html) {
+            out += range.html;
+            last = range.end;
+            return;
+        }
+        out += '<a class="rs-message-link" href="' + escapeHtml(range.href) +
+            '" data-url="' + escapeHtml(range.href) + '" rel="noopener noreferrer">' +
+            escapeHtml(label) + '</a>';
+        last = range.end;
     });
     out += escapeHtml(value.slice(last));
     return out.replace(/\n/g, '<br>');
 }
 
-// Check color reflects the observable delivery state, independent of transport
-// method. Propagation remains a node deposit, not recipient delivery.
-function _messageStateIconHtml(msg) {
-    var state = msg.state;
-    var SVG_OPEN = '<svg viewBox="0 0 16 16" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">';
-    var ICON = {
-        read: '<polyline points="1 8 4 11 9 4"/><polyline points="5 8 8 11 13 4"/>',
-        check: '<polyline points="3 8 7 12 13 4"/>',
-        clock: '<circle cx="8" cy="8" r="6"/><polyline points="8 4 8 8 11 10"/>',
-        x: '<line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/>',
-        rejected: '<circle cx="8" cy="8" r="6"/><line x1="5" y1="5" x2="11" y2="11"/><line x1="11" y1="5" x2="5" y2="11"/>',
-        envelope: '<rect x="2" y="4" width="12" height="9" rx="1.5"/><polyline points="2.5 5 8 10 13.5 5"/>'
-    };
-    function wrap(cls, label, body) {
-        return ' <span class="msg-state-icon ' + cls + '" role="img" aria-label="' + label + '">' + SVG_OPEN + body + '</svg></span>';
-    }
+function _messageIsMarkdown(msg) {
+    return !!(msg && Number(msg.renderer) === 2 && window.RS && RS.markdown);
+}
 
-    if (state === 'read') return wrap('msg-state-read', 'Read', ICON.read);
-    if (state === 'failed' || state === 'timeout') return wrap('msg-state-failed', 'Failed', ICON.x);
-    if (state === 'cancelled') return wrap('msg-state-cancelled', 'Sending cancelled', ICON.x);
-    if (state === 'rejected') return wrap('msg-state-rejected', 'Rejected', ICON.rejected) + ' <span class="msg-state-label">Rejected</span>';
-    if (state === 'propagated') return wrap('msg-state-propagated', 'Stored in Offline Inbox', ICON.envelope);
-    if (state === 'delivered') return wrap('msg-state-delivered', 'Delivered', ICON.check);
-    if (state === 'sent') return wrap('msg-state-sent', 'Sent', ICON.check);
-    // In-flight: sending, routing, propagating, generating, outbound,
-    // resending, Link setup, or Resource transfer.
-    var progressPercent = _messageProgressPercent(msg);
-    var label = progressPercent !== null
-        ? 'Sending ' + progressPercent + '%'
-        : 'Sending';
-    return wrap('msg-state-sending', label, ICON.clock);
+function _stripMessageMarkdown(text) {
+    return window.RS && RS.markdown ? RS.markdown.strip(text) : String(text || '');
+}
+
+function _messageBodyHtml(msg, hasRenderedAudio) {
+    var body = _messageBodyContent(msg, hasRenderedAudio);
+    var title = ((msg && msg.title) || '').trim();
+    var subject = title ? '<strong class="msg-subject">' + escapeHtml(title) + '</strong>' : '';
+    if (_messageIsMarkdown(msg) && body.trim()) {
+        var rendered = RS.markdown.render(body, { links: _messageLinkRanges });
+        if (rendered != null) return { html: subject + rendered, markdown: true };
+    }
+    var text = body.trim() ? body : '';
+    return { html: subject + (text ? linkifyMessageText(text) : ''), markdown: false };
+}
+
+// Delivery marks on a 16 px grid, one colour except Not delivered. One check is Sent,
+// two are Delivered (the recipient's proof); the envelope is an Offline Inbox deposit.
+var MSG_MARKS = {
+    sending: ['Sending', '<circle cx="8" cy="8" r="6"/><polyline points="8 4.5 8 8 10.5 9.5"/>'],
+    sent: ['Sent', '<polyline points="3 8.5 6.5 12 13 4.5"/>'],
+    delivered: ['Delivered', '<polyline points="1.5 8.5 5 12 11.5 4.5"/><polyline points="8.5 11 9.5 12 16 4.5"/>'],
+    propagated: ['In the Offline Inbox', '<rect x="2" y="3.5" width="12" height="9" rx="1.5"/><polyline points="2.5 4.5 8 9 13.5 4.5"/>'],
+    waiting: ['Waiting to send', '<path d="M4 2h8M4 14h8M5 2v2.5L8 8l-3 3.5V14M11 2v2.5L8 8l3 3.5V14"/>'],
+    failed: ['Not delivered', '<line x1="8" y1="2.5" x2="8" y2="9.5"/><line x1="8" y1="13" x2="8" y2="13.01"/>'],
+    cancelled: ['Sending cancelled', '<line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/>'],
+    rejected: ['Rejected', '<circle cx="8" cy="8" r="6"/><line x1="5" y1="5" x2="11" y2="11"/><line x1="11" y1="5" x2="5" y2="11"/>'],
+    paper: ['Paper message', '<rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><path d="M9 9h2v2H9zM13 9v1M9 14h5v-2"/>']
+};
+
+function _messageMarkSvg(kind) {
+    return '<svg class="msg-mark-ico" viewBox="0 0 16 16" aria-hidden="true">' + MSG_MARKS[kind][1] + '</svg>';
+}
+
+function _messageMarkKind(msg) {
+    var state = msg && msg.state;
+    if (state === 'paper') return 'paper';
+    // "!" as other messengers mark a send that needs you; the cross is for what you cancelled.
+    if (state === 'failed' || state === 'timeout') return 'failed';
+    // Parked until it can go; the clock is for an attempt that is running now.
+    if (['cancelled', 'rejected', 'propagated', 'delivered', 'sent', 'waiting'].indexOf(state) !== -1) return state;
+    // On its way: queued, routing, Link setup, or Resource transfer. Once a copy
+    // of this attempt left, it stays Sent while the attempt tries again.
+    return msg && msg.copy_sent ? 'sent' : 'sending';
+}
+
+// Not delivered and Waiting are buttons: they open Delivery details, which holds their actions.
+function _messageStateIconHtml(msg) {
+    var kind = _messageMarkKind(msg);
+    var label = kind === 'waiting' && typeof RS !== 'undefined' && RS.coreOff && RS.coreOff.active() ? RS.coreOff.waitingLabel : MSG_MARKS[kind][0];
+    if (kind === 'failed' || kind === 'waiting') {
+        var named = label + '. Delivery details';
+        return '<button type="button" class="msg-mark msg-mark--' + kind + '" data-msg-id="' + escapeHtml(msg.id || '') + '" ' +
+            'aria-haspopup="dialog" aria-expanded="false" aria-label="' + named + '" title="' + named + '">' + _messageMarkSvg(kind) + '</button>';
+    }
+    if (kind === 'sending' && msg.delivery_stamping) {
+        label = msg.delivery_stamping === 'propagation' ? 'Sending, preparing a stamp for the Offline Inbox' : 'Sending, preparing a stamp';
+    } else if (kind === 'sending') {
+        var progressPercent = _messageProgressPercent(msg);
+        if (progressPercent !== null) label += ' ' + progressPercent + '%';
+    }
+    return '<span class="msg-mark msg-mark--' + kind + '" role="img" aria-label="' + label + '" title="' + label + '">' +
+        _messageMarkSvg(kind) + (kind === 'rejected' ? '<span>Rejected</span>' : '') + '</span>';
 }
 
 function _isCanonicalLxmfMsgId(msgId) {
     return /^[a-f0-9]{64}$/i.test(String(msgId || ''));
 }
 
-function _isTerminalMessageState(state) {
-    return ['delivered', 'propagated', 'failed', 'cancelled', 'rejected', 'timeout'].indexOf(state) !== -1;
-}
-
 function _messageDeliveryMethod(msg) {
     return String((msg && msg.delivery_method) || 'opportunistic').toLowerCase();
 }
 
+function _messageIsPaper(msg) {
+    return !!msg && (msg.state === 'paper' || _messageDeliveryMethod(msg) === 'paper');
+}
+
+// Local notes (rsNode update outcomes) are never sent and never alert.
+function _messageIsNote(msg) {
+    return !!msg && msg.direction === 'note';
+}
+
+// Paper never touches the network, so "Paper" replaces the delivery mark; yours reopens the QR.
+function _messagePaperChipHtml(msg, isOut) {
+    var glyph = _messageMarkSvg('paper');
+    if (isOut) {
+        return '<button type="button" class="msg-mark msg-mark--paper" data-msg-id="' + escapeHtml(msg.id || '') + '" ' +
+            'aria-label="Paper message, not sent over the network. Show QR code" title="Show QR code">' + glyph +
+            '<span aria-hidden="true">Paper</span></button>';
+    }
+    return '<span class="msg-mark msg-mark--paper" role="img" aria-label="Received as a paper message">' +
+        glyph + '<span aria-hidden="true">Paper</span></span>';
+}
+
 function _messageCanCancelSend(msg) {
-    if (!msg || msg.direction !== 'outbound' || _isTerminalMessageState(msg.state)) return false;
+    if (!msg || msg.direction !== 'outbound') return false;
     if (msg.state === 'sent') return _messageDeliveryMethod(msg) === 'direct';
-    return [
-        'pending',
-        'outbound',
-        'generating',
-        'sending',
-        'routing',
-        'resolving',
-        'propagating',
-        'resending',
-        'link_establishing',
-        'sending_via_link',
-        'resource_link_ready',
-        'resource_advertised',
-        'resource_transferring',
-        'resource_waiting_for_proof',
-        'reusing_direct_link',
-        'reusing_backchannel'
-    ].indexOf(msg.state) !== -1;
+    return _isUnsettledMessageState(msg.state);
+}
+
+// Retry sends the stored message again; rows from before the outbox have none.
+function _messageCanRetry(msg) {
+    return !!msg && msg.direction === 'outbound' && msg.retryable !== false &&
+        ['failed', 'timeout', 'cancelled'].indexOf(msg.state) !== -1 &&
+        _isCanonicalLxmfMsgId(msg.id) && !_messageIsPaper(msg);
+}
+
+// Every message you sent has Delivery details once the host names it; paper never touched the network.
+function _messageHasDeliveryDetails(msg) {
+    return !!msg && msg.direction === 'outbound' && _isCanonicalLxmfMsgId(msg.id) &&
+        !_messageIsPaper(msg) && !_messageIsNote(msg);
+}
+
+function _openDeliveryDetails(msg, returnFocus) {
+    if (!RS.deliveryDetails || !_messageHasDeliveryDetails(msg)) return null;
+    return RS.deliveryDetails.open(msg, { returnFocus: returnFocus || null });
+}
+
+// Try now and Stop trying act on the stored message, which only its final id names.
+function _messageIsWaiting(msg) {
+    return !!msg && msg.direction === 'outbound' && msg.state === 'waiting' &&
+        _isCanonicalLxmfMsgId(msg.id);
+}
+
+function _offlineInboxAvailable() {
+    if (typeof propagationStatus === 'undefined' || propagationStatus.mode === 'off') return false;
+    return propagationStatus.mode === 'auto'
+        ? !!propagationStatus.auto_active_node
+        : !!propagationStatus.propagation_node;
+}
+
+function _retryLxmfMessage(msg, method) {
+    return RS.invoke('retry_lxmf_message', {
+        args: { msg_id: msg.id, delivery_method: method }
+    }).then(function(resp) {
+        var current = _findLxmfMessageById(msg.id) || msg;
+        current.state = 'sending';
+        current.copy_sent = false;
+        if (resp && resp.method) current.delivery_method = resp.method;
+        delete current.rtt;
+        delete current.delivery_progress;
+        _cacheActiveConversation();
+        renderConversation();
+        loadConversations();
+    }).catch(function(err) {
+        showToast((err && err.message) || 'Could not send this message again', 'toast-error', 3500);
+    });
+}
+
+// Retry… : how to send this message again.
+function _openRetryMethodPopover(msg, anchor) {
+    var container = document.getElementById('lxmf-messages');
+    // The bubble, so the list opens beside the message rather than mid-row.
+    anchor = anchor && anchor.isConnected ? anchor : _findRenderedMessageBubble(container, msg.id);
+    if (!anchor) {
+        _retryLxmfMessage(msg, 'auto');
+        return;
+    }
+    var outbound = msg.direction === 'outbound';
+    var row = anchor.closest ? anchor.closest('.msg-row') : null;
+    // A phone keeps the list where the message menu was, at the message, and holds renders like it.
+    var atMessage = isCompactLayout() && !!row;
+    var retry = atMessage ? { msgId: msg.id, ownerHash: _canonicalConversationHash(lxmfActiveContact) } : null;
+    var handle = RS.kit.menu(anchor, { title: 'Send by', caption: 'Send this message by', hints: true, align: outbound ? 'end' : 'start', items: [
+        { label: 'Automatic', icon: 'refresh', onSelect: function() { _retryLxmfMessage(msg, 'auto'); } },
+        { label: 'Opportunistic', icon: 'opportunistic', hint: 'Single packets. Best for short text.', onSelect: function() { _retryLxmfMessage(msg, 'opportunistic'); } },
+        { label: 'Direct', icon: 'direct', hint: 'Opens a link first. Best for long text and files.', onSelect: function() { _retryLxmfMessage(msg, 'direct'); } },
+        { label: 'Offline Inbox', icon: 'envelope', disabled: !_offlineInboxAvailable(),
+            hint: _offlineInboxAvailable() ? 'Held in an Offline Inbox until they collect it.' : 'Turn on Offline Inbox in Settings to use it.',
+            onSelect: function() { _retryLxmfMessage(msg, 'propagated'); } },
+    ], keepFocus: atMessage, around: atMessage ? {
+        el: row,
+        rect: function() { return _messageActionRect(anchor, row); },
+        band: _messageActionBand,
+        scroller: container,
+        end: outbound,
+    } : null, onClose: retry ? function() {
+        // Dismissed through _dismissContextMenu, which flushes for itself.
+        if (_retryMethodMenu !== retry) return;
+        _retryMethodMenu = null;
+        _flushDeferredConversationRender();
+    } : null });
+    if (retry && handle) {
+        retry.handle = handle;
+        _retryMethodMenu = retry;
+    }
 }
 
 function _messageHasTransferPayload(msg) {
@@ -1689,26 +2692,30 @@ function _messageProgressPercent(msg) {
     if (!_messageShowsTransferPercent(msg)) return null;
     var progress = msg && typeof msg.delivery_progress === 'number' ? msg.delivery_progress : null;
     if (progress === null || !isFinite(progress) || progress <= 0 || progress >= 1) return null;
-    return Math.max(1, Math.min(99, Math.round(progress * 100)));
+    // LXMF reserves the first 10% for setup. Large attachment meters show
+    // the Resource payload phase, with 1% while starting and at most 99%
+    // until the receiver's proof confirms delivery.
+    var payloadProgress = Math.max(0, (progress - 0.10) / 0.90);
+    return Math.max(1, Math.min(99, Math.round(payloadProgress * 100)));
 }
 
 function _messageProgressMetaHtml(msg) {
     var percent = _messageProgressPercent(msg);
-    return percent === null ? '' : '<span class="msg-send-progress">' + percent + '%</span>';
+    return percent === null ? '' : '<span class="msg-progress">' + percent + '%</span>';
 }
 
+// An image on its way: a spinner, the percent, and cancel on the picture.
 function _messageSendCancelOverlayHtml(msg, percent) {
-    var pct = percent === null ? 0 : percent;
-    return '<button type="button" class="lxmf-send-cancel" ' +
-        'data-msg-id="' + escapeHtml(msg.id || '') + '" ' +
-        'style="--send-progress:' + pct + '%" aria-label="Cancel sending message">' +
-        '<span aria-hidden="true">&times;</span>' +
-    '</button>';
+    return '<span class="msg-image-progress"><span class="ui-spin" aria-hidden="true"></span>' +
+        (percent === null ? '' : '<span>' + percent + '%</span>') +
+        '<button type="button" class="ui-icon-btn ui-icon-btn--sm ui-icon-btn--media msg-cancel" ' +
+        'data-msg-id="' + escapeHtml(msg.id || '') + '" aria-label="Cancel sending message" title="Cancel sending">' +
+        RS.kit.icon('x') + '</button></span>';
 }
 
 function _messageInlineCancelHtml(msg) {
     if (!_messageCanCancelSend(msg)) return '';
-    return '<button type="button" class="msg-send-cancel-inline" ' +
+    return '<button type="button" class="msg-cancel msg-cancel--text" ' +
         'data-msg-id="' + escapeHtml(msg.id || '') + '" aria-label="Cancel sending message">Cancel</button>';
 }
 
@@ -1791,26 +2798,50 @@ function _cancelLxmfSend(msgId) {
     });
 }
 
-function _conversationMessagesFor(hash) {
+// The attempt's own `sending` step moves the bubble; a wake that is held back leaves it waiting.
+function _tryWaitingLxmfMessage(msg) {
+    return RS.invoke('try_waiting_now', {
+        args: { msg_id: msg.id }
+    }).catch(function(err) {
+        showToast((err && err.message) || 'Could not send this message again', 'toast-error', 3500);
+    });
+}
+
+// Opening the menu is the deliberate step and Retry undoes it, so this asks nothing.
+function _stopWaitingLxmfMessage(msg) {
+    return _invokeLxmfCancel(msg.id).then(function(resp) {
+        if (resp && resp.cancelled) {
+            _markLxmfMessageCancelled(resp.msg_id || msg.id);
+        }
+        // A message that only waited had nothing in the air: the mark says it all.
+        if (!(resp && resp.only_waiting)) _showLxmfStopResult(resp);
+    }).catch(function(err) {
+        showToast('Could not stop sending: ' + ((err && err.message) || 'error'), 'toast-error', 3500);
+    });
+}
+
+function _conversationMessagesFor(hash, thread) {
     hash = _canonicalConversationHash(hash);
-    if (hash && hash === _canonicalConversationHash(lxmfActiveContact)) {
-        return { messages: lxmfConversation, active: true };
+    thread = _resolveConversationThread(hash, thread);
+    var key = _conversationKey(hash, thread);
+    if (hash && hash === _canonicalConversationHash(lxmfActiveContact) && thread === lxmfActiveThread) {
+        return { messages: lxmfConversation, active: true, key: key };
     }
-    return { messages: (cacheGet(hash) || []).slice(), active: false };
+    return { messages: (cacheGet(key) || []).slice(), active: false, key: key };
 }
 
 function _commitConversationMessages(hash, target) {
-    hash = _canonicalConversationHash(hash);
-    if (target.active && hash === _canonicalConversationHash(lxmfActiveContact)) {
+    var key = target.key || _canonicalConversationHash(hash);
+    if (target.active && key === _activeConversationKey()) {
         lxmfConversation = target.messages;
         _cacheActiveConversation();
         return;
     }
-    if (hash) cacheSet(hash, target.messages);
+    if (key) cacheSet(key, target.messages);
 }
 
 function _appendConversationMessage(hash, message) {
-    var target = _conversationMessagesFor(hash);
+    var target = _conversationMessagesFor(hash, message && message.thread);
     target.messages.push(message);
     _commitConversationMessages(hash, target);
     return target.active;
@@ -1825,14 +2856,11 @@ function _handleLxmfSendAccepted(resp, clientMsgId, targetHash) {
         if (resp && resp.cancelled) delete _pendingLxmfCancelByClientId[clientMsgId];
         return;
     }
-    var target = _conversationMessagesFor(targetHash || lxmfActiveContact);
-    for (var i = 0; i < target.messages.length; i++) {
-        if (target.messages[i].id === clientMsgId) {
-            target.messages[i].id = serverMsgId;
-            break;
-        }
-    }
+    var target = _conversationMessagesFor(targetHash || lxmfActiveContact, owner ? owner.thread : undefined);
+    _adoptCanonicalMessageId(target.messages, clientMsgId, serverMsgId);
+    var stored = _adoptStoredFile(target.messages, serverMsgId, resp.file);
     _commitConversationMessages(targetHash || lxmfActiveContact, target);
+    if (stored && target.active) renderConversation();
     if (resp && resp.cancelled) {
         delete _pendingLxmfCancelByClientId[clientMsgId];
     } else {
@@ -1880,7 +2908,15 @@ function cacheDel(hash) {
 }
 
 function _cacheActiveConversation() {
-    if (lxmfActiveContact) cacheSet(lxmfActiveContact, lxmfConversation.slice());
+    if (lxmfActiveContact) cacheSet(_activeConversationKey(), lxmfConversation.slice());
+}
+
+// Forget every cached conversation with `hash`.
+function _cacheDelContact(hash) {
+    hash = _canonicalConversationHash(hash);
+    _cacheLru.slice().forEach(function(key) {
+        if (key === hash || key.indexOf(hash + '~') === 0) cacheDel(key);
+    });
 }
 
 function _mergeConversationMessages(hash, serverMessages) {
@@ -1891,32 +2927,25 @@ function _mergeConversationMessages(hash, serverMessages) {
 
     var seen = {};
     merged.forEach(function(msg) {
-        if (msg && msg.id) seen[msg.id] = true;
+        if (msg && msg.id) seen[msg.id] = msg;
+        // The host's copy of a send replaces the optimistic row it came from.
+        if (msg && msg.client_msg_id) seen[msg.client_msg_id] = msg;
     });
 
-    var keepStates = [
-        'sending',
-        'outbound',
-        'sent',
-        'routing',
-        'resolving',
-        'propagating',
-        'propagated',
-        'link_establishing',
-        'sending_via_link',
-        'resource_link_ready',
-        'resource_advertised',
-        'resource_transferring',
-        'resource_waiting_for_proof',
-        'reusing_direct_link',
-        'reusing_backchannel'
-    ];
     var now = Date.now() / 1000;
     cached.forEach(function(msg) {
-        if (!msg || !msg.id || seen[msg.id] || msg.direction !== 'outbound') return;
+        if (!msg || !msg.id || msg.direction !== 'outbound') return;
         var state = msg.state || '';
+        var read = seen[msg.id];
+        if (read) {
+            // A read that started before a proof or an outcome arrived does not take it back.
+            if (LXMF_OUTBOUND_STATES[state] === 'done' && _messageStateAfterStep(read.state, state) === state) {
+                read.state = state;
+            }
+            return;
+        }
         var recent = !msg.timestamp || (now - msg.timestamp) < 3600;
-        if (recent && keepStates.indexOf(state) !== -1) {
+        if (recent && (_isUnsettledMessageState(state) || state === 'propagated')) {
             merged.push(msg);
             seen[msg.id] = true;
         }
@@ -2085,25 +3114,50 @@ function _drainImageHydrationQueue() {
                 if (!img.isConnected || img.getAttribute('data-stored-name') !== activeTask.name) return;
                 if (file.filename) img.setAttribute('data-filename', file.filename);
                 if (file.mime) img.setAttribute('data-mime', file.mime);
-                var btn = img.closest('.lxmf-image-button');
+                var btn = img.closest('.msg-image-btn');
                 if (btn) {
                     if (file.filename) btn.setAttribute('data-filename', file.filename);
                     if (file.mime) btn.setAttribute('data-mime', file.mime);
                 }
                 img.src = file.url;
+                _dropImagePreview(activeTask.name);
             }).catch(function(err) {
                 var img = activeTask.img;
                 if (!img || !img.isConnected || (err && err.code === 'inline_image_stale')) return;
-                img.classList.add('is-error');
-                img.setAttribute('alt', (err && err.code === 'inline_image_unsafe')
-                    ? 'Image available as a file'
-                    : 'Image not loaded');
+                _showImageLoadFailed(img, activeTask.name, err);
             }).finally(function() {
                 _imageHydrationActive = Math.max(0, _imageHydrationActive - 1);
                 _drainImageHydrationQueue();
             });
         })(task);
     }
+}
+
+// In place of the photo: what happened, with Try again, or Save for one only a file can show.
+function _showImageLoadFailed(img, name, err) {
+    var frame = img.closest('.msg-image');
+    if (!frame || frame.querySelector('.msg-image-failed')) return;
+    var asFile = !!(err && err.code === 'inline_image_unsafe');
+    frame.classList.add('is-failed');
+    img.removeAttribute('src');
+    img.setAttribute('alt', '');
+    frame.insertAdjacentHTML('beforeend', '<div class="msg-image-failed" role="status">' +
+        '<span>' + (asFile ? 'This photo can only be saved as a file' : 'Photo didn’t load') + '</span>' +
+        (asFile
+            ? '<button type="button" class="ui-btn ui-btn--sm msg-file-save" data-stored-name="' + escapeHtml(name) + '">' + RS.kit.icon('download') + 'Save</button>'
+            : '<button type="button" class="ui-btn ui-btn--sm" data-image-retry>' + RS.kit.icon('refresh') + 'Try again</button>') +
+        '</div>');
+}
+
+function _retryImageLoad(frame) {
+    var img = frame && frame.querySelector('img.msg-img[data-stored-name]');
+    if (!img) return;
+    var failed = frame.querySelector('.msg-image-failed');
+    if (failed) failed.remove();
+    frame.classList.remove('is-failed');
+    img.setAttribute('alt', 'Photo');
+    img.removeAttribute('data-hydration-queued');
+    _queueImageHydration(img, img.getAttribute('data-stored-name'));
 }
 
 function _queueImageHydration(img, name) {
@@ -2130,79 +3184,83 @@ function _observeImageHydration(img, name) {
     _imageHydrationObserver.observe(img);
 }
 
-function _formatDateLabel(timestamp) {
-    if (!timestamp) return '';
-    var d = new Date(timestamp * 1000);
-    var now = new Date();
-    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    var msgDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    var diffDays = Math.round((today - msgDay) / 86400000);
-    if (diffDays === 0) return 'Today';
-    if (diffDays === 1) return 'Yesterday';
-    if (diffDays < 7) return d.toLocaleDateString(undefined, { weekday: 'long' });
-    if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-function renderMsgProfileStrip() {
-    var avatarEl = document.getElementById('msg-profile-avatar');
-    var nameEl = document.getElementById('msg-profile-name');
-    var statusEl = document.getElementById('msg-profile-status');
-
-    var active = null;
-    if (typeof identityList !== 'undefined') {
-        for (var i = 0; i < identityList.length; i++) {
-            if (identityList[i].is_active) { active = identityList[i]; break; }
-        }
-    }
-    if (active) {
-        var hash = active.lxmf_hash || active.hash || '';
-        var displayName = active.display_name || active.nickname || 'Me';
-        var status = typeof resolveActiveProfileStatus === 'function' ? resolveActiveProfileStatus() : '';
-        if (avatarEl) avatarEl.innerHTML = identityAvatar(hash, 36);
-        if (nameEl) nameEl.textContent = displayName;
-        if (statusEl && typeof updateProfileStatusElement === 'function') updateProfileStatusElement(statusEl, status);
-
-        var hdrAvatar = document.getElementById('header-mobile-avatar');
-        var hdrName = document.getElementById('header-mobile-name');
-        var hdrStatus = document.getElementById('header-mobile-status');
-        var mobileName = active.display_name || active.nickname || 'Account 1';
-        if (hdrAvatar) hdrAvatar.innerHTML = identityAvatar(hash, 36);
-        if (hdrName) hdrName.textContent = mobileName;
-        if (hdrStatus && typeof updateProfileStatusElement === 'function') updateProfileStatusElement(hdrStatus, status);
-    }
-}
-
-// Suppresses the synthetic click after swipe touchend.
-var _convSwipedRecently = false;
-
-function _addConvDeleteIndicator(row) {
-    if (row.querySelector('.conv-swipe-delete')) return;
-    var indicator = document.createElement('div');
-    indicator.className = 'conv-swipe-delete';
-    indicator.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
-    row.style.position = 'relative';
-    row.appendChild(indicator);
-}
-
-function _resetConvRowVisual(row) {
-    row.style.transition = 'transform 0.2s ease';
-    row.style.transform = '';
-    var del = row.querySelector('.conv-swipe-delete');
-    if (del) del.remove();
-}
+// Suppresses the click a hold leaves behind, so holding a row never also opens it.
+var _convHeldRecently = false;
 
 function _suppressNextConvClick() {
-    _convSwipedRecently = true;
-    setTimeout(function() { _convSwipedRecently = false; }, 400);
+    _convHeldRecently = true;
+    setTimeout(function() { _convHeldRecently = false; }, 400);
+}
+
+function _conversationIsMuted(hash) {
+    hash = _canonicalConversationHash(hash);
+    return (lxmfConversations || []).some(function(c) { return c && _canonicalConversationHash(c.hash) === hash && c.muted; });
+}
+
+function _setConversationMutedLocally(hash, muted) {
+    hash = _canonicalConversationHash(hash);
+    (lxmfConversations || []).forEach(function(c) {
+        if (c && _canonicalConversationHash(c.hash) === hash) c.muted = muted;
+    });
+    if (typeof lxmfConversations !== 'undefined') _renderConversationsFromCache(lxmfConversations);
+    _renderChatHeaderName();
+}
+
+// Mute: no notification, toast, or badge from this conversation; its messages still arrive.
+function _setConversationMuted(hash, muted) {
+    _setConversationMutedLocally(hash, muted);
+    RS.invoke('set_conversation_muted', { hash: hash, muted: muted }).catch(function(err) {
+        _setConversationMutedLocally(hash, !muted);
+        showToast((err && err.message) || (muted ? 'Could not mute' : 'Could not unmute'), 'toast-error', 4000);
+    });
+}
+
+function _conversationMuteItem(hash) {
+    var muted = _conversationIsMuted(hash);
+    return { label: muted ? 'Unmute' : 'Mute', icon: muted ? 'bell' : 'bell-off', onSelect: function() { _setConversationMuted(hash, !muted); } };
+}
+
+// A held conversation's menu, at its row; a right-click's, at the pointer. The list holds its
+// renders while it is open, so the row it belongs to stays put.
+var _convRowMenu = null;
+function _openConversationRowMenu(row, point) {
+    var hash = row && row.dataset.hash;
+    var item = row && row.closest('li');
+    if (!hash || !item || row.dataset.ghost === 'true') return;
+    var conversation = (lxmfConversations || []).find(function(c) { return c && _canonicalConversationHash(c.hash) === _canonicalConversationHash(hash); });
+    var name = _conversationNameInfo(hash, conversation && conversation.display_name, conversation && conversation.is_contact).name;
+    var items = [
+        _conversationMuteItem(hash),
+        { label: 'Delete…', icon: 'trash', danger: true, onSelect: function() { showConversationDeleteDialog(hash, name); } },
+    ];
+    var scroller = document.getElementById('msg-pane-scroll');
+    var state = { pending: null };
+    _convRowMenu = state;
+    function closed() {
+        if (_convRowMenu !== state) return;
+        _convRowMenu = null;
+        item.classList.remove('is-pressed');
+        if (state.pending) _renderConversationsFromCache(state.pending);
+    }
+    if (point) {
+        item.classList.add('is-pressed');
+        RS.kit.menu(row, { label: name, items: items, align: 'start', sheet: false,
+            rect: { left: point.x, right: point.x, top: point.y, bottom: point.y }, onClose: closed });
+        return;
+    }
+    RS.kit.menu(row, { title: name, items: items, onClose: closed, around: scroller ? {
+        el: item,
+        scroller: scroller,
+        band: function() { var r = scroller.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; },
+    } : null });
 }
 
 function _removeGhostRow() {
     if (!_ghostConversationHash) return;
     var container = document.getElementById('lxmf-conversations-list');
     if (container) {
-        var ghost = container.querySelector('.conv-row[data-ghost="true"]');
-        if (ghost) ghost.remove();
+        var ghost = container.querySelector('.msg-conv-row[data-ghost="true"]');
+        if (ghost && ghost.parentNode) ghost.parentNode.remove();
     }
     _ghostConversationHash = null;
 }
@@ -2223,7 +3281,7 @@ function _conversationHasVisibleMessages() {
 function _promoteGhostConversationRow(hash) {
     var container = document.getElementById('lxmf-conversations-list');
     if (!container) return;
-    var row = container.querySelector('.conv-row[data-hash="' + hash + '"]');
+    var row = container.querySelector('.msg-conv-row[data-hash="' + hash + '"]');
     if (row) row.removeAttribute('data-ghost');
     if (_ghostConversationHash === hash) _ghostConversationHash = null;
 }
@@ -2232,10 +3290,7 @@ function _onChatDetailExit() {
     var exitingHash = lxmfActiveContact;
     _clearImageBlobUrlCache();
     var input = document.getElementById('lxmf-input');
-    if (input && exitingHash) {
-        if (input.value.trim()) { _lxmfDrafts[exitingHash] = input.value; }
-        else { delete _lxmfDrafts[exitingHash]; }
-    }
+    if (exitingHash) _saveActiveDraft(input);
 
     if (!_ghostConversationHash || _ghostConversationHash !== exitingHash) {
         _activateConversation(null, 'left_conversation');
@@ -2261,14 +3316,77 @@ function _onChatDetailExit() {
     _renderConversationsFromCache(lxmfConversations || []);
 }
 
-// Cache-first render to avoid an empty-spinner flash; reconciles via fetch.
+function _refreshActiveConversationThreads() {
+    if (RS.threads) RS.threads.refresh();
+}
+
+function _saveActiveDraft(input) {
+    var key = _activeConversationKey();
+    if (!input || !key) return;
+    if (input.value.trim()) { _lxmfDrafts[key] = input.value; }
+    else { delete _lxmfDrafts[key]; }
+    var title = _lxmfTitleField();
+    if (title && title.value.trim()) _lxmfTitleDrafts[key] = title.value;
+    else delete _lxmfTitleDrafts[key];
+}
+
+function _restoreActiveDraft(input) {
+    if (!input) return;
+    input.value = _lxmfDrafts[_activeConversationKey()] || '';
+    input.style.height = '';
+    var title = _lxmfTitleField();
+    if (title) title.value = _lxmfTitleDrafts[_activeConversationKey()] || '';
+}
+
+// The conversation a list row opens: the one holding the contact's newest message.
+function _latestConversationThread(hash) {
+    hash = _canonicalConversationHash(hash);
+    var row = (lxmfConversations || []).find(function(c) {
+        return c && _canonicalConversationHash(c.hash) === hash;
+    });
+    return row && row.thread ? _canonicalConversationThread(row.thread) : '';
+}
+
+// Switch the open chat to another conversation with the same contact.
+function switchConversationThread(thread) {
+    if (!lxmfActiveContact) return;
+    thread = _canonicalConversationThread(thread);
+    if (thread === lxmfActiveThread) return;
+    var input = document.getElementById('lxmf-input');
+    _saveActiveDraft(input);
+    if (_replyTarget) clearReplyTarget();
+    var hash = _activateConversation(lxmfActiveContact, 'navigation', thread).hash;
+    _restoreActiveDraft(input);
+    return _loadConversation(hash);
+}
+window.switchConversationThread = switchConversationThread;
+
+function _openingUnreadCount(hash, thread) {
+    var items = lxmfActiveThreads && Array.isArray(lxmfActiveThreads.items) ? lxmfActiveThreads.items : null;
+    var item = items ? items.find(function(t) { return _canonicalConversationThread(t.thread) === thread; }) : null;
+    if (item && hash === _canonicalConversationHash(lxmfActiveContact)) return Math.max(0, Number(item.unread) || 0);
+    var row = (lxmfConversations || []).find(function(c) { return c && _canonicalConversationHash(c.hash) === hash; });
+    if (!row || _canonicalConversationThread(row.thread || '') !== thread) return 0;
+    return Math.max(0, Number(row.unread) || 0);
+}
+
+// Cache-first render of the open conversation with `hash` (activate it first)
+// to avoid an empty-spinner flash; reconciles via fetch.
 function _loadConversation(hash) {
     hash = _canonicalConversationHash(hash);
+    var thread = _resolveConversationThread(hash);
+    var key = _conversationKey(hash, thread);
     var loadOwner = _conversationOwnerSnapshot();
+    var loadClears = _messagesClearedCount;
     // Reactions are keyed per message; drop the previous conversation's
     // entries so the map doesn't accumulate across switches.
     _msgReactions = {};
-    var cached = cacheGet(hash);
+    // Read before get_conversation marks it read: where the new messages start.
+    var unread = _openingUnreadCount(hash, thread);
+    _unreadMarker = unread ? { key: key, count: unread, firstId: null, placed: false } : null;
+    _jumpNewIds = [];
+    _clearMessageSelection();
+    var cached = cacheGet(key);
     if (cached && cached.length > 0) {
         lxmfConversation = cached;
     } else {
@@ -2276,15 +3394,69 @@ function _loadConversation(hash) {
     }
     renderConversation({ forceScrollBottom: true });
     // get_conversation fetches messages AND marks-read; broadcasts unread_total.
-    RS.invoke('get_conversation', { hash: hash }).then(function(result) {
-        if (!_conversationOwnerIdentityIsCurrent(loadOwner)) return;
-        var messages = _mergeConversationMessages(hash, (result && result.messages) || []);
-        cacheSet(hash, messages);
-        if (hash === lxmfActiveContact) {
+    return RS.invoke('get_conversation', { hash: hash, thread: thread || null }).then(function(result) {
+        if (!_conversationOwnerIsCurrent(loadOwner) || loadClears !== _messagesClearedCount) return;
+        var messages = _mergeConversationMessages(key, (result && result.messages) || []);
+        cacheSet(key, messages);
+        if (key === _activeConversationKey()) {
+            lxmfActiveThreads = (result && result.threads) || null;
             lxmfConversation = messages;
             renderConversation({ forceScrollBottom: true });
         }
     }).catch(function() {});
+}
+
+
+// The open conversation's rows from the host, merged as a load merges them (its
+// copy of a send replaces the optimistic row), keeping the scroll, the unread
+// line and the selection; it draws again only when a row changed. A resume runs
+// it, since events sent while the window was away never reached it.
+function reconcileActiveConversation() {
+    if (!lxmfActiveContact) return Promise.resolve(false);
+    var hash = _canonicalConversationHash(lxmfActiveContact);
+    var thread = lxmfActiveThread;
+    var key = _activeConversationKey();
+    var owner = _conversationOwnerSnapshot();
+    var clears = _messagesClearedCount;
+    var asked = {};
+    lxmfConversation.forEach(function(msg) { if (msg && msg.id) asked[msg.id] = true; });
+    return RS.invoke('get_conversation', { hash: hash, thread: thread || null }).then(function(result) {
+        if (!_conversationOwnerIsCurrent(owner) || clears !== _messagesClearedCount || key !== _activeConversationKey()) return false;
+        _cacheActiveConversation();
+        var messages = _mergeConversationMessages(key, (result && result.messages) || []);
+        // Rows that arrived while the host answered stay until the next read has them.
+        var merged = {};
+        messages.forEach(function(msg) {
+            if (msg && msg.id) merged[msg.id] = true;
+            if (msg && msg.client_msg_id) merged[msg.client_msg_id] = true;
+        });
+        var late = lxmfConversation.filter(function(msg) { return msg && msg.id && !asked[msg.id] && !merged[msg.id]; });
+        if (late.length) {
+            messages = messages.concat(late).sort(function(a, b) {
+                return (Number(a && a.timestamp) || 0) - (Number(b && b.timestamp) || 0);
+            });
+        }
+        if (result && result.threads) lxmfActiveThreads = result.threads;
+        if (JSON.stringify(messages) === JSON.stringify(lxmfConversation)) return false;
+        lxmfConversation = messages;
+        _cacheActiveConversation();
+        renderConversation();
+        return true;
+    }).catch(function() { return false; });
+}
+
+// The list the rows live in; the empty, loading, and error states replace it.
+function _conversationListEl(container) {
+    var list = container.querySelector('ul.msg-conv-list');
+    if (list) return list;
+    container.innerHTML = '<ul class="ui-list msg-conv-list" aria-label="Conversations"></ul>';
+    return container.firstChild;
+}
+
+function _markActiveConversationRow(container, hash) {
+    container.querySelectorAll('.msg-conv-row[aria-current]').forEach(function(r) { r.removeAttribute('aria-current'); });
+    var row = hash ? container.querySelector('.msg-conv-row[data-hash="' + hash + '"]') : null;
+    if (row) row.setAttribute('aria-current', 'true');
 }
 
 // Placeholder row shown until the backend confirms the conversation exists.
@@ -2293,107 +3465,37 @@ function _ensureGhostRow(hash) {
     if (!container) return;
 
     if (_ghostConversationHash && _ghostConversationHash !== hash) {
-        var oldGhost = container.querySelector('.conv-row[data-ghost="true"]');
-        if (oldGhost) oldGhost.remove();
+        var oldGhost = container.querySelector('.msg-conv-row[data-ghost="true"]');
+        if (oldGhost && oldGhost.parentNode) oldGhost.parentNode.remove();
     }
 
-    var existing = container.querySelector('.conv-row[data-hash="' + hash + '"]');
-    if (existing) {
-        container.querySelectorAll('.conv-row.active').forEach(function(r) { r.classList.remove('active'); });
-        existing.classList.add('active');
+    if (container.querySelector('.msg-conv-row[data-hash="' + hash + '"]')) {
+        _markActiveConversationRow(container, hash);
         _ghostConversationHash = null;
         return;
     }
 
-    var empty = container.querySelector('.empty-state');
-    if (empty) empty.remove();
-
-    var nameInfo = _conversationNameInfo(hash, null, false);
-
-    var row = document.createElement('div');
-    row.className = 'conv-row active';
-    row.dataset.hash = hash;
-    row.dataset.ghost = 'true';
-    var avatarHtml = '<span class="conv-avatar">' + identityAvatar(hash, 36) + '</span>';
-    row.innerHTML =
-        avatarHtml +
-        '<div class="conv-row-content">' +
-            '<div class="conv-row-top">' +
-                '<span class="conv-name' + (nameInfo.isHash ? ' is-hash' : '') + '" title="' + (nameInfo.isHash ? escapeHtml(hash) : '') + '">' + ratspeakDisplayNameHtml(nameInfo.name, hash) + '</span>' +
-                '<span class="conv-time"></span>' +
-            '</div>' +
-            '<div class="conv-row-bottom">' +
-                '<span class="conv-preview"></span>' +
-            '</div>' +
-        '</div>';
-
-    container.querySelectorAll('.conv-row.active').forEach(function(r) { r.classList.remove('active'); });
-
-    container.insertBefore(row, container.firstChild);
-
-    row.addEventListener('click', function() {
-        if (_convSwipedRecently) return;
-        var clickHash = this.dataset.hash;
-        clickHash = _activateConversation(clickHash, 'navigation').hash;
-        container.querySelectorAll('.conv-row.active').forEach(function(r) { r.classList.remove('active'); });
-        this.classList.add('active');
-        _loadConversation(clickHash);
-        loadConversations();
-    });
-
+    var list = _conversationListEl(container);
+    list.insertAdjacentHTML('afterbegin', _conversationRowHtml({ hash: hash, last_message: '' }, { ghost: true }));
+    _markActiveConversationRow(container, hash);
     _ghostConversationHash = hash;
 }
 
 function _updateConversationPreview(hash, previewText, timestamp) {
     var container = document.getElementById('lxmf-conversations-list');
     if (!container) return;
-
-    var empty = container.querySelector('.empty-state');
-    if (empty) empty.remove();
-    var loading = container.querySelector('.loading-state');
-    if (loading) loading.remove();
-
-    var row = container.querySelector('.conv-row[data-hash="' + hash + '"]');
-    if (row) {
-        var previewEl = row.querySelector('.conv-preview');
-        if (previewEl) previewEl.textContent = (previewText || '').substring(0, 50);
-        var timeEl = row.querySelector('.conv-time');
-        if (timeEl) timeEl.textContent = timestamp ? formatConvTime(timestamp) : '';
-        // Drop the ghost marker so the row survives refreshes.
-        row.removeAttribute('data-ghost');
-        if (row !== container.firstChild) {
-            container.insertBefore(row, container.firstChild);
-        }
-    } else {
-        var nameInfo = _conversationNameInfo(hash, null, false);
-        var newRow = document.createElement('div');
-        newRow.className = 'conv-row active';
-        newRow.dataset.hash = hash;
-        var newAvatarHtml = '<span class="conv-avatar">' + identityAvatar(hash, 36) + '</span>';
-        newRow.innerHTML =
-            newAvatarHtml +
-            '<div class="conv-row-content">' +
-                '<div class="conv-row-top">' +
-                    '<span class="conv-name' + (nameInfo.isHash ? ' is-hash' : '') + '" title="' + (nameInfo.isHash ? escapeHtml(hash) : '') + '">' + ratspeakDisplayNameHtml(nameInfo.name, hash) + '</span>' +
-                    '<span class="conv-time">' + (timestamp ? formatConvTime(timestamp) : '') + '</span>' +
-                '</div>' +
-                '<div class="conv-row-bottom">' +
-                    '<span class="conv-preview">' + escapeHtml((previewText || '').substring(0, 50)) + '</span>' +
-                '</div>' +
-            '</div>';
-        container.insertBefore(newRow, container.firstChild);
-
-        newRow.addEventListener('click', function() {
-            if (_convSwipedRecently) return;
-            var clickHash = this.dataset.hash;
-            clickHash = _activateConversation(clickHash, 'navigation').hash;
-            container.querySelectorAll('.conv-row.active').forEach(function(r) { r.classList.remove('active'); });
-            this.classList.add('active');
-            _loadConversation(clickHash);
-            loadConversations();
-        });
-    }
-
+    var list = _conversationListEl(container);
+    var row = container.querySelector('.msg-conv-row[data-hash="' + hash + '"]');
+    var payload = Object.assign({}, _conversationPayloadForHash(hash) || { hash: hash }, {
+        last_message: (previewText || '').substring(0, 200),
+        last_direction: 'outbound',
+        timestamp: timestamp,
+        unread: 0
+    });
+    var html = _conversationRowHtml(payload, { current: true });
+    if (row) row.parentNode.remove();
+    list.insertAdjacentHTML('afterbegin', html);
+    _markActiveConversationRow(container, hash);
     if (_ghostConversationHash === hash) {
         _ghostConversationHash = null;
     }
@@ -2401,15 +3503,36 @@ function _updateConversationPreview(hash, previewText, timestamp) {
 
 function _conversationPreviewForMessage(message) {
     if (!message) return '';
-    if (message.audio && Number(message.audio.mode) === 0x10) return 'Voice message';
+    var title = (message.title || '').trim();
+    if (title) return _messagePlainContent(message, !!message.audio).trim();
+    if (message.audio && (Number(message.audio.mode) === 0x10 || Number(message.audio.mode) === 0x03)) return 'Voice message';
     if (message.audio) return 'Unsupported audio';
-    var content = (message.content || '').trim();
+    var raw = (_messageIsMarkdown(message) ? _stripMessageMarkdown(message.content) : (message.content || '')).trim();
+    var content = raw.replace(/\n?\[File:[^\]]*\]\s*$/, '').trim();
     if (content) return content;
     if (message.image) return 'Photo';
+    if (raw) return _attachmentFallbackPreview(raw);
     if (Array.isArray(message.attachments) && message.attachments.length > 0) {
         return message.attachments[0].filename || 'Attachment';
     }
     return '';
+}
+
+// A message's "[File: name]" line is the fallback other apps read; a preview says Photo or the file's name.
+function _attachmentFallbackPreview(text) {
+    var trimmed = String(text || '').trim();
+    var file = /(?:^|\n)\[File:\s*([^\]]*)\]\s*$/.exec(trimmed);
+    if (!file) return trimmed;
+    var before = trimmed.slice(0, file.index).trim();
+    if (before) return before;
+    var name = file[1].trim();
+    if (/\.(jpe?g|png|gif|webp|heic|heif|avif|bmp)$/i.test(name)) return 'Photo';
+    return name || 'Attachment';
+}
+
+function _conversationListPreview(c) {
+    var text = c.last_message || '';
+    return _attachmentFallbackPreview(Number(c.preview_renderer) === 2 ? _stripMessageMarkdown(text) : text);
 }
 
 function _lastVisibleConversationMessage() {
@@ -2434,8 +3557,6 @@ function _optimisticConversationPayload() {
         is_contact: false,
         last_message: _conversationPreviewForMessage(last),
         last_direction: last.direction || 'outbound',
-        last_state: last.state || '',
-        last_delivery_method: last.delivery_method || null,
         timestamp: last.timestamp || (Date.now() / 1000),
         unread: 0,
     };
@@ -2452,73 +3573,161 @@ function _mergeOptimisticConversation(convos) {
     return rows;
 }
 
+// Presence on a list avatar: the kit's row presence, Active or Seen recently.
+function _conversationPresence(hash) {
+    var peer = _peerInfo(hash);
+    if (!peer || !peer.last_seen) return { tier: null, heard: 0 };
+    return { tier: RS.kit.rowPresence(peer.last_seen), heard: peer.last_seen };
+}
+
+// One conversation row (the kit list row), shared by Messages and Home. opts: { current, ghost }.
+function _conversationRowHtml(c, opts) {
+    opts = opts || {};
+    var hash = c.hash;
+    var nameInfo = _conversationNameInfo(hash, c.display_name, c.is_contact);
+    var presence = _conversationPresence(hash);
+    var title = nameInfo.isHash
+        ? '<span class="msg-title-hash" title="' + escapeHtml(RS.kit.hash.text(hash, 'full')) + '">' + escapeHtml(nameInfo.name) + '</span>'
+        : ratspeakDisplayNameHtml(nameInfo.name, hash);
+    var preview = _conversationListPreview(c);
+    var sub = preview || c.thread_label
+        ? (c.thread_label ? '<span class="msg-thread">' + escapeHtml(c.thread_label) + '</span> · ' : '') +
+            (preview && c.last_direction === 'outbound' ? 'You: ' : '') + escapeHtml(preview)
+        : 'No messages yet';
+    var unread = Number(c.unread) || 0;
+    var count = unread > 0
+        ? '<span class="ui-count' + (c.muted ? ' is-muted' : '') + '" aria-label="' + unread + ' unread">' + (unread > 99 ? '99+' : unread) + '</span>'
+        : '';
+    var muted = c.muted ? _conversationMutedMark() : '';
+    var time = c.timestamp
+        ? '<span class="ui-time" title="' + escapeHtml(RS.kit.time.full(c.timestamp)) + '">' + escapeHtml(RS.kit.time.row(c.timestamp)) + '</span>'
+        : '';
+    return '<li data-key="' + escapeHtml(hash) + '"><button type="button" class="ui-row msg-conv-row' + (unread > 0 ? ' is-unread' : '') + '" data-hash="' + escapeHtml(hash) + '" data-presence="' + (presence.tier || '') + '"' +
+        (opts.current ? ' aria-current="true"' : '') + (opts.ghost ? ' data-ghost="true"' : '') + '>' +
+        RS.kit.avatar(hash, 'row', presence.tier, presence.heard) +
+        '<span class="ui-row-main"><span class="ui-row-top' + (muted ? ' ui-row-top--hug' : '') + '"><span class="ui-row-title">' + title + '</span>' + muted + time + '</span>' +
+        '<span class="ui-row-sub"><span class="t">' + sub + '</span>' + count + '</span></span></button></li>';
+}
+
+function _conversationMutedMark() {
+    return '<span class="conv-muted" role="img" aria-label="Muted" title="Muted">' + RS.kit.icon('bell-off') + '</span>';
+}
+
+function _openConversationFromRow(hash) {
+    if (_convHeldRecently || !hash) return;
+    if (_ghostConversationHash && _ghostConversationHash !== hash) _removeGhostRow();
+    // Per-conversation draft persistence on switch.
+    var input = document.getElementById('lxmf-input');
+    _saveActiveDraft(input);
+    hash = _activateConversation(hash, 'navigation', _latestConversationThread(hash)).hash;
+    _restoreActiveDraft(input);
+    var container = document.getElementById('lxmf-conversations-list');
+    if (container) _markActiveConversationRow(container, hash);
+    _loadConversation(hash);
+    loadConversations();
+    if (isCompactLayout()) {
+        RS.viewStack.push('chat-detail', { meta: { contactHash: hash } });
+        history.pushState({ view: 'message', detail: true }, '', '#message');
+    }
+}
+
+function _conversationListStateHtml(state) {
+    if (state === 'loading') {
+        return '<div class="ui-empty ui-empty--inline" role="status"><span class="ui-spin ui-spin--ring" aria-hidden="true"></span><span>Loading conversations</span></div>';
+    }
+    if (state === 'error') {
+        return '<div class="ui-empty ui-empty--center" data-list-state="error"><span class="ui-tile ui-tile--lg ui-tile--error">' + RS.kit.icon('alert') + '</span>' +
+            '<h3 class="ui-empty-title">Couldn’t load your conversations</h3>' +
+            '<p class="ui-empty-body">Ratspeak couldn’t read them from this device.</p>' +
+            '<div class="ui-empty-actions"><button type="button" class="ui-btn" data-list-action="retry">' + RS.kit.icon('refresh') + 'Try again</button></div></div>';
+    }
+    return '<div class="ui-empty ui-empty--center" data-list-state="empty"><span class="ui-tile ui-tile--lg">' + RS.kit.icon('message') + '</span>' +
+        '<h3 class="ui-empty-title">No conversations yet</h3>' +
+        '<p class="ui-empty-body">Message a contact, someone you found in Peers, or any LXMF address.</p>' +
+        '<div class="ui-empty-actions"><button type="button" class="ui-btn ui-btn--primary" data-list-action="new">' + RS.kit.icon('compose') + 'New message</button>' +
+        '<button type="button" class="ui-link ui-phone-only" data-list-action="share">Share your contact card</button></div></div>';
+}
+
 function renderCockpitConversations() {
     renderDashboardRecentMessages();
 }
 
+// Home's Recent messages: the five latest conversations, as the Messages list draws them.
 function renderDashboardRecentMessages() {
     var container = document.getElementById('dashboard-recent-messages');
     if (!container) return;
 
-    RS.invoke('api_lxmf_conversations').then(function(convos) {
-        if (!convos || convos.length === 0) {
-            container.innerHTML = '<div class="empty-state" style="padding:24px;">' +
-                '<span class="empty-state-primary">No messages yet</span>' +
-                '<span class="empty-state-hint">Send your first encrypted message</span>' +
-            '</div>';
-            return;
-        }
-
-        container.innerHTML = convos.slice(0, 5).map(function(c) {
-            var nameInfo = _conversationNameInfo(c.hash, c.display_name, c.is_contact);
-            var rawPreview = c.last_message || '';
-            var dirPrefix = c.last_direction === 'outbound' ? 'You: ' : '';
-            var preview = dirPrefix + rawPreview;
-            var time = c.timestamp ? formatConvTime(c.timestamp) : '';
-            var unreadClass = c.unread > 0 ? ' unread' : '';
-            var unreadBadge = c.unread > 0 ? '<span class="conv-unread-badge">' + c.unread + '</span>' : '';
-            var nameClass = 'conv-name' + (nameInfo.isHash ? ' is-hash' : '');
-            var avatarHtml = '<div class="conv-avatar-wrap"><span class="conv-avatar">' + identityAvatar(c.hash, 40) + '</span></div>';
-
-            return '<div class="conv-row' + unreadClass + '" data-hash="' + escapeHtml(c.hash) + '">' +
-                avatarHtml +
-                '<div class="conv-row-content">' +
-                    '<div class="conv-row-top">' +
-                        '<span class="' + nameClass + '" title="' + (nameInfo.isHash ? escapeHtml(c.hash) : '') + '">' + ratspeakDisplayNameHtml(nameInfo.name, c.hash) + '</span>' +
-                        '<span class="conv-time">' + time + '</span>' +
-                    '</div>' +
-                    '<div class="conv-row-bottom">' +
-                        '<span class="conv-preview">' + escapeHtml(preview) + '</span>' +
-                        unreadBadge +
-                    '</div>' +
-                '</div>' +
-            '</div>';
-        }).join('');
-
-        container.querySelectorAll('.conv-row').forEach(function(el) {
-            el.addEventListener('click', function() {
-                var hash = this.dataset.hash;
-                hash = _activateConversation(hash, 'navigation').hash;
-                switchView('message');
-                _loadConversation(hash);
-                loadConversations();
-            });
+    var convos = lxmfConversations;
+    var viewAll = document.getElementById('dash-view-all-messages');
+    if (viewAll) viewAll.hidden = !convos || convos.length === 0;
+    if (!container._recentBound) {
+        container._recentBound = true;
+        container.addEventListener('click', function(e) {
+            var row = e.target.closest && e.target.closest('.msg-conv-row');
+            if (!row) return;
+            var hash = _activateConversation(row.dataset.hash, 'navigation', _latestConversationThread(row.dataset.hash)).hash;
+            switchView('message');
+            _loadConversation(hash);
+            loadConversations();
         });
-    }).catch(function() {});
+    }
+    if (!convos || convos.length === 0) {
+        RS.kit.morph(container, '<div class="ui-empty">' +
+            '<span class="ui-tile ui-tile--lg">' + RS.kit.icon('message') + '</span>' +
+            '<h3 class="ui-empty-title">No messages yet</h3>' +
+            '<p class="ui-empty-body">Write to someone nearby, or to anyone by their LXMF address. Every message is end-to-end encrypted.</p>' +
+            '<div class="ui-empty-actions"><button type="button" class="ui-btn" data-home-new-message>' + RS.kit.icon('compose') + 'New message</button></div>' +
+        '</div>');
+        return;
+    }
+
+    RS.kit.morph(container, '<ul class="ui-list" aria-label="Recent messages">' +
+        convos.slice(0, 5).map(function(c) { return _conversationRowHtml(c); }).join('') + '</ul>');
 }
 
 var _loadConversationsTimer = null;
+var _conversationsRetryTimer = null;
 var _lastConversationsLoad = 0;
 var _conversationsFirstLoadDone = false;
-// Stacked fetches park spawn_blocking DB connections past the frontend
-// 5s timeout, which wedges the pool. Coalesce to a single in-flight call.
+var _conversationsRevision = 0;
+// Home and Messages share one snapshot and at most one outstanding IPC read.
 var _convFetchInFlight = false;
+var _convFetchAgain = false;
 
-// Force path bypasses debounce + in-flight guard for error-recovery.
-function loadConversationsForce() {
+function _cancelConversationsTimers() {
+    clearTimeout(_loadConversationsTimer);
+    clearTimeout(_conversationsRetryTimer);
+    _loadConversationsTimer = null;
+    _conversationsRetryTimer = null;
+}
+
+function _resetConversationList() {
+    _cancelConversationsTimers();
+    _conversationsRevision += 1;
+    _conversationsFirstLoadDone = false;
     _lastConversationsLoad = 0;
-    _convFetchInFlight = false;
-    loadConversations();
+    lxmfConversations = [];
+    // Retain the in-flight lease until the old IPC actually settles. Queue the
+    // new identity's read instead of pretending the old request was cancelled.
+    _convFetchAgain = _convFetchInFlight;
+    _renderConversationsFromCache(lxmfConversations);
+    renderDashboardRecentMessages();
+}
+
+function _acceptConversations(convos) {
+    _conversationsRevision += 1;
+    _conversationsFirstLoadDone = true;
+    lxmfConversations = Array.isArray(convos) ? convos : [];
+    _cancelConversationsTimers();
+    _renderConversationsFromCache(lxmfConversations);
+    renderDashboardRecentMessages();
+    if (typeof RS !== 'undefined' && RS.textShares) RS.textShares.recipientsChanged();
+}
+
+function loadConversationsForce() {
+    _cancelConversationsTimers();
+    _lastConversationsLoad = 0;
+    _loadConversationsReal();
 }
 
 function loadConversations() {
@@ -2526,7 +3735,6 @@ function loadConversations() {
     if (convList && !convList._ptrAttached) {
         RS.gestures.attachPullToRefresh(convList, { onRefresh: loadConversations });
     }
-
     var now = Date.now();
     if (now - _lastConversationsLoad < 500) {
         if (!_loadConversationsTimer) {
@@ -2537,58 +3745,62 @@ function loadConversations() {
         }
         return;
     }
-    if (_loadConversationsTimer) {
-        clearTimeout(_loadConversationsTimer);
-        _loadConversationsTimer = null;
-    }
+    clearTimeout(_loadConversationsTimer);
+    _loadConversationsTimer = null;
     _loadConversationsReal();
 }
 
 function _loadConversationsReal(retryCount) {
-    retryCount = retryCount || 0;
-    if (_convFetchInFlight && retryCount === 0) return;
-    _convFetchInFlight = true;
-    _lastConversationsLoad = Date.now();
+    if (_convFetchInFlight) { _convFetchAgain = true; return; }
+    clearTimeout(_conversationsRetryTimer);
+    _conversationsRetryTimer = null;
     var container = document.getElementById('lxmf-conversations-list');
-    if (!container) { _convFetchInFlight = false; return; }
-
-    // Cap retries at 2 so we never park >3 spawn_blocking DB tasks at once.
-    var willRetry = false;
-    var scheduleRetry = function(delay) {
-        willRetry = true;
-        setTimeout(function() { _loadConversationsReal(retryCount + 1); }, delay);
-    };
-
+    if (!container) return;
+    retryCount = retryCount || 0;
+    _convFetchInFlight = true;
+    _convFetchAgain = false;
+    _lastConversationsLoad = Date.now();
+    var owner = _conversationOwnerSnapshot();
+    var revision = _conversationsRevision;
+    function current() {
+        return _conversationOwnerIdentityIsCurrent(owner) && revision === _conversationsRevision;
+    }
+    function scheduleRetry(delay) {
+        _conversationsRetryTimer = setTimeout(function() {
+            _conversationsRetryTimer = null;
+            if (current()) _loadConversationsReal(retryCount + 1);
+        }, delay);
+    }
     RS.invoke('api_lxmf_conversations').then(function(convos) {
+        // A mutation broadcast or identity replacement supersedes older reads.
+        if (!current()) return;
         if (!_conversationsFirstLoadDone && (!convos || convos.length === 0) && retryCount < 2) {
             scheduleRetry(1500);
             return;
         }
-        _conversationsFirstLoadDone = true;
-        lxmfConversations = Array.isArray(convos) ? convos : [];
-        _renderConversationsFromCache(lxmfConversations);
+        _acceptConversations(convos);
     }).catch(function(err) {
-        var transient = err && err.code === 'service_unavailable';
-        if (retryCount < 2 && (transient || err)) {
+        if (!current()) return;
+        if (retryCount < 2) {
             scheduleRetry(Math.min(2000, (retryCount + 1) * 1000));
             return;
         }
-        // Fall back to cache; next mutation broadcast will heal us.
-        if (lxmfConversations && lxmfConversations.length > 0) {
+        if (lxmfConversations.length > 0) {
             _renderConversationsFromCache(lxmfConversations);
-            return;
-        }
-        if (container && !container.querySelector('.conv-row')) {
-            container.innerHTML = '<div class="empty-state"><svg class="empty-state-svg empty-state-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><span class="empty-state-primary">Couldn\'t load conversations.</span></div>';
+        } else if (!container.querySelector('.msg-conv-row')) {
+            container.innerHTML = _conversationListStateHtml('error');
         }
     }).finally(function() {
-        if (!willRetry) _convFetchInFlight = false;
+        _convFetchInFlight = false;
+        if (_convFetchAgain) _loadConversationsReal();
     });
 }
 
 function _renderConversationsFromCache(convos) {
     var container = document.getElementById('lxmf-conversations-list');
     if (!container) return;
+    _bindConversationList(container);
+    if (_convRowMenu) { _convRowMenu.pending = convos; return; }
 
     convos = _mergeOptimisticConversation(convos);
     convos = convos.map(function(conversation) {
@@ -2602,131 +3814,67 @@ function _renderConversationsFromCache(convos) {
             container.innerHTML = '';
             _ensureGhostRow(_ghostConversationHash);
         } else {
-            container.innerHTML = '<div class="empty-state">' +
-                '<svg class="empty-state-svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>' +
-                '<span class="empty-state-primary">No conversations yet</span>' +
-                '<span class="empty-state-hint">Tap the compose button to start messaging</span>' +
-            '</div>';
+            RS.kit.morph(container, _conversationListStateHtml(_conversationsFirstLoadDone ? 'empty' : 'loading'));
         }
+        _renderFirstRunDetail();
         return;
     }
 
-    var html = '';
-    convos.forEach(function(c) {
-            var nameInfo = _conversationNameInfo(c.hash, c.display_name, c.is_contact);
-            var rawPreview = c.last_message || '';
-            var dirPrefix = c.last_direction === 'outbound' ? 'You: ' : '';
-            var preview = dirPrefix + rawPreview;
-            var time = c.timestamp ? formatConvTime(c.timestamp) : '';
-            var activeClass = (lxmfActiveContact === c.hash) ? ' active' : '';
-            var unreadClass = c.unread > 0 ? ' unread' : '';
-            var unreadBadge = c.unread > 0 ? '<span class="conv-unread-badge">' + c.unread + '</span>' : '';
-            var nameClass = 'conv-name' + (nameInfo.isHash ? ' is-hash' : '');
-            var avatarHtml = identityAvatar(c.hash, 40);
+    RS.kit.morph(container, '<ul class="ui-list msg-conv-list" aria-label="Conversations">' + convos.map(function(c) {
+        return _conversationRowHtml(c, { current: lxmfActiveContact === c.hash });
+    }).join('') + '</ul>');
 
-            var statusClass = 'offline';
-            var convPeer = _peerInfo(c.hash);
-            if (convPeer) statusClass = _peerPresenceClass(convPeer);
-
-            var previewStateHtml = '';
-            if (c.last_direction === 'outbound' && c.last_state) {
-                // Conversation list uses the same icon helper as the message
-                // bubble. `last_delivery_method` is not in the conversations
-                // payload yet, so unknown messages render as opportunistic
-                // (muted ✓ for delivered/sent) by default.
-                previewStateHtml = _messageStateIconHtml({
-                    state: c.last_state,
-                    delivery_method: c.last_delivery_method || null,
-                });
-            }
-
-            html += '<div class="conv-row' + activeClass + unreadClass + '" data-hash="' + escapeHtml(c.hash) + '">' +
-                '<div class="conv-avatar-wrap"><span class="conv-avatar">' + avatarHtml + '</span><span class="conv-status-dot ' + statusClass + '"></span></div>' +
-                '<div class="conv-row-content">' +
-                    '<div class="conv-row-top">' +
-                        '<span class="' + nameClass + '" title="' + (nameInfo.isHash ? escapeHtml(c.hash) : '') + '">' + ratspeakDisplayNameHtml(nameInfo.name, c.hash) + '</span>' +
-                        '<span class="conv-time">' + time + '</span>' +
-                    '</div>' +
-                    '<div class="conv-row-bottom">' +
-                        '<span class="conv-preview">' + previewStateHtml + escapeHtml(preview) + '</span>' +
-                        unreadBadge +
-                    '</div>' +
-                '</div>' +
-            '</div>';
-        });
-        container.innerHTML = html;
-        _refreshRenderedConversationPresence();
-
-        container.querySelectorAll('.conv-row').forEach(function(el) {
-            el.addEventListener('click', function() {
-                if (_convSwipedRecently) return;
-                var hash = this.dataset.hash;
-                if (_ghostConversationHash && _ghostConversationHash !== hash) {
-                    _removeGhostRow();
-                }
-                // Per-thread draft persistence on switch.
-                var input = document.getElementById('lxmf-input');
-                if (input && lxmfActiveContact) {
-                    if (input.value.trim()) { _lxmfDrafts[lxmfActiveContact] = input.value; }
-                    else { delete _lxmfDrafts[lxmfActiveContact]; }
-                }
-                hash = _activateConversation(hash, 'navigation').hash;
-                if (input) { input.value = _lxmfDrafts[hash] || ''; input.style.height = ''; }
-                container.querySelectorAll('.conv-row.active').forEach(function(r) { r.classList.remove('active'); });
-                this.classList.add('active');
-                _loadConversation(hash);
-                loadConversations();
-                if (isCompactLayout()) {
-                    RS.viewStack.push('chat-detail', { meta: { contactHash: hash } });
-                    history.pushState({ view: 'message', detail: true }, '', '#message');
-                }
-            });
-        });
-
-        // Re-inject ghost row if the server list doesn't yet include the conversation.
-        if (_ghostConversationHash && _ghostConversationHash === lxmfActiveContact) {
-            if (!container.querySelector('.conv-row[data-hash="' + _ghostConversationHash + '"]')) {
-                _ensureGhostRow(_ghostConversationHash);
-            }
+    // Re-inject ghost row if the server list doesn't yet include the conversation.
+    if (_ghostConversationHash && _ghostConversationHash === lxmfActiveContact) {
+        if (!container.querySelector('.msg-conv-row[data-hash="' + _ghostConversationHash + '"]')) {
+            _ensureGhostRow(_ghostConversationHash);
         }
-
-    if (!container._convSwipeAttached) {
-        container._convSwipeAttached = true;
-        RS.gestures.attachSwipe(container, {
-            delegated: '.conv-row',
-            direction: 'left',
-            distanceThreshold: RS.gestures.SWIPE_DISTANCE_CONV_DELETE_PX,
-            hapticAt: { commit: 'warning' },
-            onProgress: function(dx, _dy, _progress, row) {
-                if (!row) return;
-                var offset = Math.max(0, Math.min(-dx, 120));
-                row.style.transform = 'translateX(-' + offset + 'px)';
-                row.style.transition = 'none';
-                _addConvDeleteIndicator(row);
-                var del = row.querySelector('.conv-swipe-delete');
-                if (del) del.style.opacity = Math.min(1, offset / 80);
-            },
-            onCommit: function(row) {
-                if (!row) return;
-                _suppressNextConvClick();
-                var hash = row.dataset.hash;
-                if (!hash) {
-                    _resetConvRowVisual(row);
-                    return;
-                }
-                var nameEl = row.querySelector('.conv-name');
-                var name = nameEl ? nameEl.textContent : (hash ? (typeof shortHash === 'function' ? shortHash(hash, 8, 4) : hash.substring(0, 12)) : 'this conversation');
-                _resetConvRowVisual(row);
-                showConversationDeleteDialog(hash, name);
-            },
-            onCancel: function(dx, _dy, row) {
-                if (!row) return;
-                // Half-swipe still suppresses synthetic click.
-                if (dx < -10) _suppressNextConvClick();
-                _resetConvRowVisual(row);
-            }
-        });
     }
+    _renderFirstRunDetail();
+}
+
+// One delegated handler: rows open their conversation, the empty and error states act.
+function _bindConversationList(container) {
+    if (container._convListBound) return;
+    container._convListBound = true;
+    container.addEventListener('click', function(e) {
+        var row = e.target.closest && e.target.closest('.msg-conv-row');
+        if (row) {
+            _openConversationFromRow(row.dataset.hash);
+            return;
+        }
+        var action = e.target.closest && e.target.closest('[data-list-action]');
+        if (!action) return;
+        var kind = action.getAttribute('data-list-action');
+        if (kind === 'retry') {
+            container.innerHTML = _conversationListStateHtml('loading');
+            loadConversationsForce();
+        } else if (kind === 'new') {
+            openNewMessageSheet();
+        } else if (kind === 'share' && typeof openActiveIdentityContactCard === 'function') {
+            openActiveIdentityContactCard();
+        }
+    });
+    // Hold a conversation (touch) or right-click it (pointer) for Mute and Delete….
+    RS.gestures.attachLongPress(container, {
+        duration: 500,
+        excludeZone: function(touch) { return !(touch.target && touch.target.closest && touch.target.closest('.msg-conv-row')); },
+        hapticStages: [{ at: 0.55, level: 'light' }],
+        onFire: function(touch) {
+            var row = touch.target.closest('.msg-conv-row');
+            if (!row || !row.isConnected) return;
+            _suppressNextConvClick();
+            _openConversationRowMenu(row, null);
+        }
+    });
+    container.addEventListener('contextmenu', function(e) {
+        var row = e.target.closest && e.target.closest('.msg-conv-row');
+        if (!row) return;
+        e.preventDefault();
+        // A touch's own contextmenu follows its hold, which already opened the menu.
+        if (document.documentElement.dataset.inputModality === 'touch') return;
+        _openConversationRowMenu(row, { x: e.clientX, y: e.clientY });
+    });
 }
 
 // T2-3: per-poll full re-renders are gated. Hidden views skip the rebuild
@@ -2755,484 +3903,65 @@ function _gateClean(container, html) {
     return false;
 }
 
-function renderContactList() {
-    var container = document.getElementById('lxmf-contacts');
-    if (!container) return;
-    if (_gateHidden('view-message', container)) return;
-
-    if (lxmfContacts.length === 0) {
-        var emptyHtml = '<div class="empty-state">' +
-            '<svg class="empty-state-svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>' +
-            '<span class="empty-state-primary">No contacts yet</span>' +
-            '<span class="empty-state-hint">Add a contact to start a conversation</span>' +
-        '</div>';
-        if (_gateClean(container, emptyHtml)) return;
-        container.innerHTML = emptyHtml;
-        return;
-    }
-
-    var sorted = lxmfContacts.slice().sort(function(a, b) {
-        var na = (a.display_name || '').toLowerCase();
-        var nb = (b.display_name || '').toLowerCase();
-        if (na < nb) return -1;
-        if (na > nb) return 1;
-        return 0;
-    });
-
-    var html = '';
-    var lastLetter = '';
-    sorted.forEach(function(c) {
-        var name = c.display_name || 'Anonymous';
-        var firstChar = name.charAt(0).toUpperCase();
-        var letter = /[A-Z]/.test(firstChar) ? firstChar : '#';
-        if (letter !== lastLetter) {
-            html += '<div class="contact-letter-separator">' + letter + '</div>';
-            lastLetter = letter;
-        }
-        var activeClass = (lxmfActiveContact === c.hash) ? ' active' : '';
-        // Prefer transport route/activity; fall back to identity-known.
-        var reachStatus = 'unknown';
-        var reachTitle = 'Unknown — no path data';
-        var hopBadge = '';
-        var peer = _peerInfo(c.hash);
-        if (peer) {
-            reachStatus = peer.status || 'unknown';
-            reachTitle = _peerActivityLabel(peer) + ' - ' + _peerRouteLabel(peer);
-            if (peer.hops !== null && peer.hops !== undefined) {
-                hopBadge = '<span class="contact-hop-badge">' + peer.hops + (peer.hops === 1 ? ' hop' : ' hops') + '</span>';
-            }
-        } else {
-            var idStatus = contactIdentityStatus[c.hash] || 'unknown';
-            reachStatus = idStatus === 'known' ? 'reachable' : 'unknown';
-            reachTitle = idStatus === 'known' ? 'Identity known' : 'Identity unknown — announce needed';
-        }
-        html += '<div class="lxmf-contact' + activeClass + '" data-hash="' + escapeHtml(c.hash) + '" tabindex="0" role="button">' +
-            '<span class="contact-id-status status-' + reachStatus + '" title="' + reachTitle + '" role="img" aria-label="' + reachTitle + '"></span>' +
-            '<span class="lxmf-contact-name">' + ratspeakDisplayNameHtml(name, c) + hopBadge + '</span>' +
-            '<button class="lxmf-contact-remove" data-hash="' + escapeHtml(c.hash) + '" title="Remove contact">&times;</button>' +
-        '</div>';
-    });
-    if (_gateClean(container, html)) return;
-    container.innerHTML = html;
-
-    container.querySelectorAll('.lxmf-contact').forEach(function(el) {
-        function activateContact() {
-            var hash = _activateConversation(el.dataset.hash, 'navigation').hash;
-            renderContactList();
-            _loadConversation(hash);
-        }
-        el.addEventListener('click', activateContact);
-        el.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                activateContact();
-            }
-        });
-    });
-
-    container.querySelectorAll('.lxmf-contact-remove').forEach(function(btn) {
-        btn.addEventListener('click', function(e) {
-            e.stopPropagation();
-            var hash = this.dataset.hash;
-            var contact = lxmfContacts.find(function(c) { return c.hash === hash; });
-            var name = contact ? (contact.display_name || 'Anonymous') : (typeof shortHash === 'function' ? shortHash(hash, 8, 4) : hash.substring(0, 12));
-            rsConfirm({ message: 'Remove contact "' + name + '"?', danger: true, confirmText: 'Remove' }).then(function(ok) {
-                if (!ok) return;
-                RS.invokeOrToast('remove_contact', { hash: hash }, 'Could not remove contact');
-                if (lxmfActiveContact === hash) {
-                    _activateConversation(null, 'contact_removed');
-                    lxmfConversation = [];
-                    renderConversation();
-                }
-            });
-        });
-    });
-}
-
-function renderStandaloneContactList() {
-    var container = document.getElementById('contacts-standalone-list');
-    if (!container) return;
-
-    if (!container._ptrAttached) {
-        RS.gestures.attachPullToRefresh(container, { onRefresh: renderStandaloneContactList });
-    }
-    if (_gateHidden('view-contacts', container)) return;
-
-    var countEl = document.getElementById('contacts-count');
-
-    if (lxmfContacts.length === 0) {
-        if (countEl) countEl.textContent = '0 contacts';
-        var emptyHtml = '<div class="empty-state">' +
-            '<svg class="empty-state-svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>' +
-            '<span class="empty-state-primary">No contacts yet</span>' +
-            '<span class="empty-state-hint">Add a contact from Peers, or tap +</span>' +
-        '</div>';
-        if (_gateClean(container, emptyHtml)) return;
-        container.innerHTML = emptyHtml;
-        return;
-    }
-
-    var searchInput = document.getElementById('contacts-search');
-    var query = searchInput ? searchInput.value.toLowerCase().trim() : '';
-
-    var sorted = lxmfContacts.slice().sort(function(a, b) {
-        var la = contactSectionLetter(a);
-        var lb = contactSectionLetter(b);
-        var aIsHash = la === '#';
-        var bIsHash = lb === '#';
-        if (aIsHash !== bIsHash) return aIsHash ? 1 : -1;
-        var na = (a.display_name || '').toLowerCase();
-        var nb = (b.display_name || '').toLowerCase();
-        if (na < nb) return -1;
-        if (na > nb) return 1;
-        return 0;
-    });
-
-    if (query) {
-        sorted = sorted.filter(function(c) {
-            var name = (c.display_name || '').toLowerCase();
-            return name.indexOf(query) !== -1 || c.hash.toLowerCase().indexOf(query) !== -1;
-        });
-    }
-
-    if (sorted.length === 0) {
-        var noMatchHtml = '<div class="empty-state"><span class="empty-state-primary">No matches</span></div>';
-        if (_gateClean(container, noMatchHtml)) return;
-        container.innerHTML = noMatchHtml;
-        return;
-    }
-
-    if (countEl) countEl.textContent = lxmfContacts.length + (lxmfContacts.length === 1 ? ' contact' : ' contacts');
-
-    var html = '';
-    var lastLetter = null;
-    sorted.forEach(function(c) {
-        var letter = contactSectionLetter(c);
-        if (letter !== lastLetter) {
-            html += '<div class="contacts-group-header">' + escapeHtml(letter) + '</div>';
-            lastLetter = letter;
-        }
-        var name = c.display_name || 'Anonymous';
-        var avatarHtml = '<span class="contacts-avatar">' + identityAvatar(c.hash, 40) + '</span>';
-        html += '<div class="contacts-row" data-hash="' + escapeHtml(c.hash) + '">' +
-            avatarHtml +
-            '<div class="contacts-row-content">' +
-                '<span class="contacts-row-name">' + ratspeakDisplayNameHtml(name, c) + '</span>' +
-                '<span class="contacts-row-hash">' + escapeHtml(c.hash) + '</span>' +
-            '</div>' +
-        '</div>';
-    });
-    if (_gateClean(container, html)) return;
-    container.innerHTML = html;
-
-    container.querySelectorAll('.contacts-row').forEach(function(el) {
-        el.addEventListener('click', function() {
-            showContactDetailSheet(this.dataset.hash);
-        });
-    });
-}
-
-function renderNetworkContactList() {
-    var container = document.getElementById('dashboard-contacts-list');
-    if (!container) return;
-    if (_gateHidden('view-dashboard', container)) return;
-
-    if (lxmfContacts.length === 0) {
-        var emptyHtml = '<div class="empty-state p-10"><span class="empty-state-primary">No contacts yet</span></div>';
-        if (_gateClean(container, emptyHtml)) return;
-        container.innerHTML = emptyHtml;
-        return;
-    }
-
-    var sorted = lxmfContacts.slice().sort(function(a, b) {
-        var na = (a.display_name || '').toLowerCase();
-        var nb = (b.display_name || '').toLowerCase();
-        return na < nb ? -1 : na > nb ? 1 : 0;
-    });
-
-    var html = '';
-    sorted.forEach(function(c) {
-        var name = c.display_name || 'Anonymous';
-        var truncHash = typeof shortHash === 'function' ? shortHash(c.hash, 8, 4) : (c.hash.length > 12 ? c.hash.substring(0, 6) + '\u2026' + c.hash.substring(c.hash.length - 4) : c.hash);
-        var avatarHtml = '<span class="contacts-avatar">' + identityAvatar(c.hash, 32) + '</span>';
-        html += '<div class="contacts-row" data-hash="' + escapeHtml(c.hash) + '" style="padding:8px 12px;min-height:40px;">' +
-            avatarHtml +
-            '<div class="contacts-row-content">' +
-                '<span class="contacts-row-name">' + ratspeakDisplayNameHtml(name, c) + '</span>' +
-                '<span class="contacts-row-hash">' + escapeHtml(truncHash) + '</span>' +
-            '</div>' +
-        '</div>';
-    });
-    if (_gateClean(container, html)) return;
-    container.innerHTML = html;
-
-    container.querySelectorAll('.contacts-row').forEach(function(el) {
-        el.addEventListener('click', function() { showContactDetailSheet(this.dataset.hash); });
-    });
-}
-
+// Home: the header actions, each card's View all, the empty-state actions, and the rows.
 document.addEventListener('DOMContentLoaded', function() {
-    var addBtn = document.getElementById('dashboard-contacts-add-btn');
-    if (addBtn) {
-        addBtn.addEventListener('click', function(e) {
-            if (typeof openContactAddOptions === 'function') {
-                openContactAddOptions(addBtn);
-                return;
-            }
-            rsPromptContact({ title: 'Add Contact' }).then(function(result) {
-                if (!result) return;
-                RS.invokeOrToast('add_contact', { args: { hash: result.hash, display_name: result.display_name } }, 'Could not add contact');
-            });
-        });
-    }
-    var dashAnnounce = document.getElementById('dash-announce');
-    if (dashAnnounce) {
-        dashAnnounce.addEventListener('click', function() {
+    var home = document.getElementById('view-dashboard');
+    if (!home) return;
+    home.addEventListener('click', function(e) {
+        var target = e.target.closest('button');
+        if (!target || !home.contains(target)) return;
+        if (target.id === 'dash-announce' || target.hasAttribute('data-home-announce')) {
             tryTriggerAnnounce();
-        });
-    }
-    var dashNewMessage = document.getElementById('dash-new-message');
-    if (dashNewMessage) {
-        dashNewMessage.addEventListener('click', function() {
+        } else if (target.id === 'dash-new-message' || target.hasAttribute('data-home-new-message') ||
+                target.id === 'dash-view-all-messages') {
             switchView('message');
-        });
-    }
-    var dashAddConnection = document.getElementById('dash-add-connection');
-    if (dashAddConnection) {
-        dashAddConnection.addEventListener('click', function() {
-            switchView('network');
-        });
-    }
-    var dashViewAllMessages = document.getElementById('dash-view-all-messages');
-    if (dashViewAllMessages) {
-        dashViewAllMessages.addEventListener('click', function() {
-            switchView('message');
-        });
-    }
-    var dashViewNetwork = document.getElementById('dash-view-network');
-    if (dashViewNetwork) {
-        dashViewNetwork.addEventListener('click', function() {
+        } else if (target.hasAttribute('data-home-open-network')) {
+            if (RS.netShell) RS.netShell.open();
+        } else if (target.id === 'dash-view-network') {
             switchView('peers');
-        });
-    }
-});
-
-function showContactDetailSheet(hash) {
-    var existing = document.getElementById('contact-detail-overlay');
-    if (existing) existing.remove();
-    var existingSheet = document.getElementById('contact-detail-sheet');
-    if (existingSheet) existingSheet.remove();
-
-    var contact = lxmfContacts.find(function(c) { return c.hash === hash; });
-    var name = contact ? (contact.display_name || 'Anonymous') : (typeof shortHash === 'function' ? shortHash(hash, 8, 4) : hash.substring(0, 4) + '...' + hash.substring(hash.length - 4));
-
-    var reachStatus = 'unknown';
-    var peer = _peerInfo(hash);
-    var routeLabel = _peerRouteLabel(peer);
-    var hopsText = peer && peer.hops !== null && peer.hops !== undefined
-        ? peer.hops + (peer.hops === 1 ? ' hop' : ' hops')
-        : '\u2014';
-    var lastHeardText = _peerLastHeardLabel(peer);
-    var firstHeardText = _peerFirstHeardLabel(peer);
-    var pathAgeText = _peerPathAgeLabel(peer);
-    var viaText = _peerViaLabel(peer);
-    var ifaceText = _peerInterfaceLabel(peer);
-    if (peer) reachStatus = peer.status || 'unknown';
-
-    var avatarSvg = identityAvatar(hash, 64);
-
-    var overlay = document.createElement('div');
-    overlay.id = 'contact-detail-overlay';
-    overlay.className = 'bottom-sheet-overlay';
-
-    var sheet = document.createElement('div');
-    sheet.id = 'contact-detail-sheet';
-    sheet.className = 'bottom-sheet';
-    sheet.innerHTML =
-        '<div class="bottom-sheet-handle"></div>' +
-        '<div class="bottom-sheet-body">' +
-            '<button class="contact-detail-edit-btn" id="cd-edit-name-btn" title="Edit display name" aria-label="Edit display name">' +
-                '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>' +
-            '</button>' +
-            '<div class="contact-detail-avatar">' + avatarSvg + '</div>' +
-            '<div class="contact-detail-name">' + ratspeakDisplayNameHtml(name, contact || hash) + '</div>' +
-            '<div class="contact-detail-hash-row">' +
-                '<span class="contact-detail-hash">' + escapeHtml(hash) + '</span>' +
-                '<button class="contact-detail-copy-btn" id="cd-copy-hash-btn" title="Copy LXMF address" aria-label="Copy LXMF address">' +
-                    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>' +
-                '</button>' +
-            '</div>' +
-            '<div class="contact-detail-actions contact-detail-primary-actions entity-action-grid">' +
-                voiceActionButtonHtml('cd-call-btn', hash) +
-                '<button class="nr-btn entity-action-btn" id="cd-message-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Message</span></button>' +
-            '</div>' +
-            '<div class="contact-detail-fields">' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">Last heard</span>' +
-                    '<span class="contact-detail-field-value"><span class="contact-id-status status-' + reachStatus + '"></span> ' + escapeHtml(lastHeardText) + '</span>' +
-                '</div>' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">First heard</span>' +
-                    '<span class="contact-detail-field-value">' + escapeHtml(firstHeardText) + '</span>' +
-                '</div>' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">Route</span>' +
-                    '<span class="contact-detail-field-value">' + escapeHtml(routeLabel) + '</span>' +
-                '</div>' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">Hops</span>' +
-                    '<span class="contact-detail-field-value">' + escapeHtml(hopsText) + '</span>' +
-                '</div>' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">Path age</span>' +
-                    '<span class="contact-detail-field-value">' + escapeHtml(pathAgeText) + '</span>' +
-                '</div>' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">Via</span>' +
-                    '<span class="contact-detail-field-value">' + escapeHtml(viaText) + '</span>' +
-                '</div>' +
-                '<div class="contact-detail-field">' +
-                    '<span class="contact-detail-field-label">Interface</span>' +
-                    '<span class="contact-detail-field-value">' + escapeHtml(ifaceText) + '</span>' +
-                '</div>' +
-            '</div>' +
-            '<div class="contact-detail-actions contact-detail-danger-actions entity-action-grid">' +
-                '<button class="danger-btn entity-action-btn" id="cd-remove-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg><span>Remove</span></button>' +
-                '<button class="danger-btn entity-action-btn" id="cd-block-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg><span>Block</span></button>' +
-            '</div>' +
-        '</div>';
-
-    document.body.appendChild(overlay);
-    document.body.appendChild(sheet);
-    // Force layout flush so the .open transition runs.
-    // eslint-disable-next-line no-unused-expressions
-    sheet.offsetHeight;
-    sheet.classList.add('open');
-    overlay.classList.add('active');
-
-    function closeSheet() {
-        sheet.classList.remove('open');
-        overlay.classList.remove('active');
-        setTimeout(function() {
-            if (overlay.parentNode) overlay.remove();
-            if (sheet.parentNode) sheet.remove();
-        }, 200);
-    }
-
-    if (typeof initSheetSwipeDismiss === 'function') {
-        initSheetSwipeDismiss('contact-detail-sheet', 'contact-detail-overlay', closeSheet);
-    }
-
-    // Icon is the only copy affordance; hash text remains selectable without copying.
-    var copyBtn = document.getElementById('cd-copy-hash-btn');
-    if (copyBtn) {
-        copyBtn.addEventListener('click', function(ev) {
-            ev.stopPropagation();
-            RS.copyText(hash).then(function(ok) {
-                if (ok) showCopyConfirmationToast('Address');
-            });
-        });
-    }
-
-    // add_contact is upsert-by-hash; new display_name renames in place.
-    var editBtn = document.getElementById('cd-edit-name-btn');
-    if (editBtn) {
-        editBtn.addEventListener('click', function(ev) {
-            ev.stopPropagation();
-            if (typeof rsPrompt !== 'function') return;
-            var currentName = contact ? (contact.display_name || '') : '';
-            rsPrompt({
-                message: 'Display name:',
-                defaultValue: currentName,
-                placeholder: 'Display name',
-            }).then(function(newName) {
-                if (newName === null) return;
-                var trimmed = newName.trim();
-                RS.invokeOrToast('add_contact', { args: { hash: hash, display_name: trimmed || null } }, 'Could not add contact');
-                closeSheet();
-            });
-        });
-    }
-
-    document.getElementById('cd-message-btn').addEventListener('click', function() {
-        closeSheet();
-        if (typeof openConversationWith === 'function') {
-            openConversationWith(hash);
-        } else {
-            if (typeof switchView === 'function') switchView('message');
+        } else if (target.closest('#dashboard-peers-list') && target.dataset.hash) {
+            if (typeof openConversationWith === 'function') openConversationWith(target.dataset.hash);
         }
-    });
-    wireVoiceActionButton('cd-call-btn', closeSheet);
-
-    document.getElementById('cd-remove-btn').addEventListener('click', function() {
-        closeSheet();
-        rsConfirm({ message: 'Remove contact "' + name + '"?', danger: true, confirmText: 'Remove' }).then(function(ok) {
-            if (!ok) return;
-            RS.invokeOrToast('remove_contact', { hash: hash }, 'Could not remove contact');
-        });
-    });
-
-    document.getElementById('cd-block-btn').addEventListener('click', function() {
-        closeSheet();
-        rsConfirmWithCheckbox({
-            message: 'Block "' + name + '"? They won\'t appear in your peers list and their messages will be hidden.',
-            danger: true,
-            confirmText: 'Block',
-            checkboxLabel: 'Also block at the network layer (drop their packets entirely)',
-            checkboxHelp: 'Stops their messages from reaching this device at all, instead of just hiding them. Useful for relay nodes. This affects all accounts on this device.',
-            defaultChecked: false
-        }).then(function(result) {
-            if (!result.confirmed) return;
-            RS.invokeOrToast('block_contact', { args: { hash: hash, escalate_to_blackhole: result.checked } }, 'Could not block contact')
-                .then(function(resp) {
-                    if (resp && resp.blackhole_pending && typeof showToast === 'function') {
-                        showToast('Blocked. Network filtering starts after their next announce.', 'toast-warning', 5000);
-                    }
-                })
-                .catch(function() {});
-        });
-    });
-}
-
-document.addEventListener('DOMContentLoaded', function() {
-    var searchInput = document.getElementById('contacts-search');
-    if (searchInput) {
-        searchInput.addEventListener('input', function() {
-            if (typeof renderStandaloneContactList === 'function') renderStandaloneContactList();
-        });
-        searchInput.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter') { e.preventDefault(); this.blur(); }
-        });
-    }
-    function openAddContactPrompt(trigger) {
-        if (typeof openContactAddOptions === 'function' && trigger) {
-            openContactAddOptions(trigger);
-            return;
-        }
-        rsPromptContact({ title: 'Add Contact' }).then(function(result) {
-            if (!result) return;
-            RS.invokeOrToast('add_contact', { args: { hash: result.hash, display_name: result.display_name } }, 'Could not add contact');
-        });
-    }
-
-    RS.gestures.bindViewFabClick('contacts-add-fab', function() {
-        openAddContactPrompt(document.getElementById('contacts-add-fab'));
-    });
-    var contactsHeaderAddBtn = document.getElementById('contacts-add-btn');
-    if (contactsHeaderAddBtn) contactsHeaderAddBtn.addEventListener('click', function() {
-        openAddContactPrompt(contactsHeaderAddBtn);
     });
 });
 
 window.renderConversation = renderConversation;
 
-function _messageDisplayContent(msg, hasRenderedAudio) {
+function _messageBodyContent(msg, hasRenderedAudio) {
     var displayContent = (msg && msg.content) || '';
     if (msg && (msg.image || (msg.attachments && msg.attachments.length > 0)) && displayContent) {
         displayContent = displayContent.replace(/\n?\[File:[^\]]*\]\s*$/, '');
     }
     if (hasRenderedAudio && displayContent.trim() === 'Voice message') displayContent = '';
     return displayContent;
+}
+
+function _messageDisplayContent(msg, hasRenderedAudio) {
+    var displayContent = _messageBodyContent(msg, hasRenderedAudio);
+    var title = ((msg && msg.title) || '').trim();
+    if (title) return title + (displayContent.trim() ? '\n\n' + displayContent : '');
+    return displayContent;
+}
+
+// Copy keeps Markdown source, but spoilers still covered in this bubble stay hidden.
+function _messageCopyText(msg, content) {
+    var text = _messageDisplayContent(msg, !!(msg && msg.audio));
+    var spoilers = content && content.querySelectorAll ? content.querySelectorAll('.md-spoiler') : [];
+    if (!_messageIsMarkdown(msg) || !spoilers.length) return text;
+    var body = RS.markdown.redactSpoilers(_messageBodyContent(msg, !!msg.audio), function(i) {
+        return !!(spoilers[i] && spoilers[i].classList.contains('is-revealed'));
+    });
+    var title = ((msg && msg.title) || '').trim();
+    return title ? title + (body.trim() ? '\n\n' + body : '') : body;
+}
+
+// Previews, reply quotes and search show Markdown messages without syntax.
+function _messagePlainContent(msg, hasRenderedAudio) {
+    if (!_messageIsMarkdown(msg)) return _messageDisplayContent(msg, hasRenderedAudio);
+    var body = _stripMessageMarkdown(_messageBodyContent(msg, hasRenderedAudio));
+    var title = ((msg && msg.title) || '').trim();
+    if (title) return title + (body.trim() ? '\n\n' + body : '');
+    return body;
 }
 
 function _mobileMessageActionsUseLongPress() {
@@ -3250,10 +3979,11 @@ function _mergeConversationRenderOptions(previous, next) {
 }
 
 function _activeActionOwnsCurrentMessage() {
-    if (!_activeContextMenu || !_activeContextMenu.msgId) return false;
-    if (_activeContextMenu.ownerHash !== _canonicalConversationHash(lxmfActiveContact)) return false;
+    var active = _activeContextMenu || _retryMethodMenu;
+    if (!active || !active.msgId) return false;
+    if (active.ownerHash !== _canonicalConversationHash(lxmfActiveContact)) return false;
     return lxmfConversation.some(function(message) {
-        return message.id === _activeContextMenu.msgId;
+        return message.id === active.msgId;
     });
 }
 
@@ -3411,6 +4141,351 @@ function _flushDeferredConversationRender(expectedGeneration) {
     return true;
 }
 
+function _messageForElement(el) {
+    var bubble = el && el.closest ? el.closest('.msg-bubble[data-msg-id]') : null;
+    var msg = bubble ? _conversationMessageById(bubble.getAttribute('data-msg-id')) : null;
+    return { bubble: bubble, msg: msg };
+}
+
+// The jump button: shown away from the latest, counting new messages still below the view.
+function _syncJumpButton(container) {
+    var btn = document.getElementById('lxmf-jump-btn');
+    if (!btn || !container) return;
+    var away = !!lxmfActiveContact && lxmfConversation.length > 0 && container.clientHeight > 0 &&
+        !RS.chatScroll.nearBottom(container);
+    if (!away) {
+        btn.hidden = true;
+        _jumpNewIds = [];
+        return;
+    }
+    var ids = _jumpNewIds.slice();
+    var marker = _unreadMarker && _unreadMarker.key === _activeConversationKey() ? _unreadMarker.firstId : null;
+    if (marker) {
+        var seen = false;
+        lxmfConversation.forEach(function(m) {
+            if (m.id === marker) seen = true;
+            if (seen && m.direction === 'inbound' && ids.indexOf(m.id) === -1) ids.push(m.id);
+        });
+    }
+    var bottom = container.getBoundingClientRect().bottom;
+    var below = ids.filter(function(id) {
+        var bubble = _findRenderedMessageBubble(container, id);
+        return bubble && bubble.getBoundingClientRect().top > bottom - 24;
+    }).length;
+    var badge = btn.querySelector('.ui-count');
+    if (badge) {
+        badge.hidden = !below;
+        badge.textContent = below > 99 ? '99+' : String(below);
+    }
+    btn.setAttribute('aria-label', 'Jump to latest' + (below ? ', ' + below + (below === 1 ? ' new message' : ' new messages') : ''));
+    btn.hidden = false;
+}
+
+// One set of delegated listeners for everything inside the transcript.
+function _wireTranscript(container) {
+    if (container._rsTranscriptWired) return;
+    container._rsTranscriptWired = true;
+
+    container.addEventListener('click', function(e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        var quote = t.closest('.msg-quote');
+        if (quote) {
+            if (_consumePendingMessageHoldActivation(e, quote)) return;
+            var targetId = quote.getAttribute('data-reply-id');
+            var targetEl = targetId ? _findRenderedMessageBubble(container, targetId) : null;
+            if (targetEl) {
+                var scrollBlock = isCompactLayout() ? 'nearest' : 'center';
+                setTimeout(function() {
+                    targetEl.scrollIntoView({ behavior: 'smooth', block: scrollBlock });
+                }, 100);
+                targetEl.classList.add('msg-highlight');
+                setTimeout(function() { targetEl.classList.remove('msg-highlight'); }, 1500);
+            }
+            return;
+        }
+        var save = t.closest('.msg-file-save[data-stored-name]');
+        if (save) {
+            e.preventDefault();
+            if (_consumePendingMessageHoldActivation(e, save)) return;
+            var name = save.getAttribute('data-stored-name');
+            RS.saveFile(name).then(function(saved) {
+                if (saved !== false && typeof showToast === 'function') showToast('Saved', 'toast-success', 2200);
+            }).catch(function(err) {
+                if (typeof showToast === 'function') {
+                    showToast('Could not download: ' + (err.message || err.code || 'unknown error'), 'toast-error', 4000);
+                } else {
+                    window.RS.diag('error', '[lxmf] file download failed:', name, err);
+                }
+            });
+            return;
+        }
+        var retry = t.closest('[data-image-retry]');
+        if (retry) {
+            e.stopPropagation();
+            _retryImageLoad(retry.closest('.msg-image'));
+            return;
+        }
+        var image = t.closest('.msg-image-btn');
+        if (image) {
+            var img = image.querySelector('img.msg-img');
+            if (!img || _consumePendingMessageHoldActivation(e, img)) return;
+            e.stopPropagation();
+            if (typeof openImageViewer === 'function') openImageViewer(img);
+            return;
+        }
+        var chatAction = t.closest('[data-chat-action]');
+        if (chatAction) {
+            var kind = chatAction.getAttribute('data-chat-action');
+            if (kind === 'show-qr' && typeof openActiveIdentityContactCard === 'function') openActiveIdentityContactCard();
+            if (kind === 'add-contact' && lxmfActiveContact) _promptContactName(lxmfActiveContact, null);
+        }
+    });
+
+    container.addEventListener('keydown', function(e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        if (!(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) return;
+        var found = _messageForElement(t);
+        if (!found.msg) return;
+        e.preventDefault();
+        var rect = found.bubble.getBoundingClientRect();
+        _showMsgContextMenu(found.msg, rect.left, rect.bottom, found.bubble, found.bubble, {
+            focusDialog: true,
+            anchor: found.bubble,
+        });
+    });
+
+    var jumpFrame = 0;
+    container.addEventListener('scroll', function() {
+        if (jumpFrame) return;
+        jumpFrame = requestAnimationFrame(function() {
+            jumpFrame = 0;
+            _syncJumpButton(container);
+        });
+    }, { passive: true });
+    var jump = document.getElementById('lxmf-jump-btn');
+    if (jump) jump.addEventListener('click', function() {
+        _jumpNewIds = [];
+        RS.chatScroll.pinToBottom(container);
+        _syncJumpButton(container);
+    });
+}
+
+// The person, in the chat header: name or short address, and the details label.
+function _renderChatHeaderName() {
+    if (!lxmfActiveContact) return;
+    var info = _conversationNameInfo(lxmfActiveContact, null, false);
+    var nameEl = document.getElementById('lxmf-chat-header-name');
+    if (nameEl) {
+        var html = (info.isHash
+            ? '<span class="msg-title-hash" title="' + escapeHtml(RS.kit.hash.text(lxmfActiveContact, 'full')) + '">' + escapeHtml(info.name) + '</span>'
+            : ratspeakDisplayNameHtml(info.name, lxmfActiveContact)) +
+            (_conversationIsMuted(lxmfActiveContact) ? _conversationMutedMark() : '');
+        if (nameEl.innerHTML !== html) nameEl.innerHTML = html;
+    }
+    var who = document.getElementById('lxmf-chat-who');
+    if (who) who.setAttribute('aria-label', info.name + ', details');
+    var input = document.getElementById('lxmf-input');
+    if (input) {
+        if (input.placeholder !== 'Message…') input.placeholder = 'Message…';
+    }
+    _syncLxmfTitleField();
+    var intro = document.querySelector('#lxmf-messages .msg-intro-name');
+    if (intro) intro.innerHTML = nameEl ? nameEl.innerHTML : escapeHtml(info.name);
+}
+
+// Nothing open: a quiet prompt, or on first run what people need to message you.
+function _noConversationHtml() {
+    var none = _conversationsFirstLoadDone && (!lxmfConversations || lxmfConversations.length === 0);
+    var own = lxmfIdentity ? (lxmfIdentity.hash || lxmfIdentity.lxmf_hash || '') : '';
+    if (none && own) {
+        return '<div class="msg-first"><div class="ui-card"><div class="ui-card-head"><h3 class="ui-card-title">Your LXMF address</h3></div>' +
+            '<div class="msg-first-addr">' + RS.kit.hash.copy(own, { form: 'full', noun: 'LXMF address' }) + '</div>' +
+            '<p class="ui-help">Give it to people so they can message you, or show them your QR code.</p>' +
+            '<button type="button" class="ui-btn" data-chat-action="show-qr">' + RS.kit.icon('qr') + 'Show QR code</button></div></div>';
+    }
+    return '<div class="ui-empty ui-empty--quiet ui-empty--center"><h3 class="ui-empty-title">Select a conversation</h3>' +
+        '<p class="ui-empty-body">Or start a new one with the compose button.</p></div>';
+}
+
+function _renderFirstRunDetail() {
+    if (lxmfActiveContact) return;
+    var container = document.getElementById('lxmf-messages');
+    if (!container) return;
+    var html = _noConversationHtml();
+    if (container._rsNoConversationHtml !== html) {
+        container._rsNoConversationHtml = html;
+        container.innerHTML = html;
+    }
+}
+
+// A conversation with no messages yet: the person, one line on encryption, and Add contact.
+function _conversationIntroHtml(hash) {
+    var info = _conversationNameInfo(hash, null, false);
+    var notContact = !_lookupContactRecord(hash);
+    var name = info.isHash
+        ? '<span class="msg-title-hash">' + escapeHtml(info.name) + '</span>'
+        : ratspeakDisplayNameHtml(info.name, hash);
+    return '<div class="msg-intro">' + RS.kit.avatar(hash, 64) +
+        '<h3 class="msg-intro-name">' + name + '</h3>' +
+        '<span class="msg-intro-sub">' + RS.kit.hash.copy(hash, { form: 'fit', noun: 'LXMF address' }) + '</span>' +
+        '<p class="msg-intro-body">' + (notContact ? 'They aren’t in your contacts yet. ' : '') +
+            'This is the start of your conversation. Messages are end-to-end encrypted.</p>' +
+        (notContact ? '<button type="button" class="ui-btn" data-chat-action="add-contact">' + RS.kit.icon('user-plus') + 'Add contact</button>' : '') +
+    '</div>';
+}
+
+// The open conversation's first unread message, counted back from the newest inbound ones.
+function _unreadMarkerFor(msgs) {
+    if (!_unreadMarker || _unreadMarker.key !== _activeConversationKey() || !_unreadMarker.count) return null;
+    if (_unreadMarker.firstId) return _unreadMarker.firstId;
+    var left = _unreadMarker.count;
+    for (var i = msgs.length - 1; i >= 0 && left > 0; i--) {
+        if (msgs[i].direction === 'inbound') {
+            left -= 1;
+            if (left === 0 && msgs[i].id) _unreadMarker.firstId = msgs[i].id;
+        }
+    }
+    return _unreadMarker.firstId || null;
+}
+
+var MSG_GROUP_SECONDS = 180;
+var MSG_EMOJI_ONLY = /^(?:\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic}|\p{Emoji_Modifier})*\s*){1,3}$/u;
+
+function _messageSameGroup(a, b) {
+    return !!(a && b && a.direction === b.direction && !_messageIsNote(a) && !_messageIsNote(b) &&
+        Math.abs(b.timestamp - a.timestamp) < MSG_GROUP_SECONDS &&
+        RS.kit.time.date(a.timestamp) === RS.kit.time.date(b.timestamp));
+}
+
+// The name a reply quote shows: You, or the first name of who wrote the quoted message.
+function _replyQuoteName(msg) {
+    var quoted = msg.reply_to_id ? _conversationMessageById(msg.reply_to_id) : null;
+    if (!quoted) return '';
+    if (quoted.direction === 'outbound') return 'You';
+    var info = _conversationNameInfo(lxmfActiveContact, null, false);
+    return info.isHash ? info.name : String(info.name || '').trim().split(/\s+/)[0];
+}
+
+function _messageReactionsHtml(msg, ourHash) {
+    var reactions = _msgReactions[msg.id] || [];
+    if (!reactions.length) return '';
+    var grouped = {};
+    var order = [];
+    reactions.forEach(function(r) {
+        if (!grouped[r.emoji]) { grouped[r.emoji] = []; order.push(r.emoji); }
+        grouped[r.emoji].push(r.sender);
+    });
+    return '<div class="msg-reacts">' + order.map(function(emoji) {
+        var count = grouped[emoji].length;
+        var isMine = grouped[emoji].indexOf(ourHash) !== -1;
+        var label = (isMine ? 'Remove' : 'Add') + ' ' + emoji + ' reaction' + (count > 1 ? ', ' + count + ' reactions' : '');
+        return '<button type="button" class="msg-react" data-emoji="' + escapeHtml(emoji) + '" data-msg-id="' + escapeHtml(msg.id) + '" ' +
+            'aria-pressed="' + (isMine ? 'true' : 'false') + '" aria-label="' + escapeHtml(label) + '">' +
+            '<span aria-hidden="true">' + escapeHtml(emoji) + '</span>' + (count > 1 ? '<span class="n" aria-hidden="true">' + count + '</span>' : '') + '</button>';
+    }).join('') + '</div>';
+}
+
+function _messageImageHtml(msg, overlay, mediaMeta) {
+    var image = msg.image;
+    var filename = image.filename || 'image';
+    var mime = image.mime_type || image.mime || '';
+    var sending = !!overlay;
+    if (image.unavailable) {
+        return '<div class="msg-file"><span class="ui-tile">' + RS.kit.icon('image') + '</span>' +
+            '<span class="msg-file-text"><span class="msg-file-name">Attachment unavailable</span></span></div>';
+    }
+    var data = 'data-filename="' + escapeHtml(filename) + '" data-mime="' + escapeHtml(mime) + '"';
+    var img;
+    var stored = '';
+    // The host's stored copy loads after render; a send shows the host's small preview until then.
+    var preview = image.preview_url ? ' src="' + escapeHtml(image.preview_url) + '"' : '';
+    if (image.stored_name) {
+        stored = ' data-stored-name="' + escapeHtml(image.stored_name) + '"';
+        img = '<img' + stored + preview + ' alt="Photo" ' + data + ' class="msg-img rs-lazy-image">';
+    } else if (preview) {
+        img = '<img' + preview + ' alt="Photo" class="msg-img" ' + data + '>';
+    } else {
+        return '';
+    }
+    return '<div class="msg-image' + (sending ? ' is-sending' : '') + '">' +
+        '<button type="button" class="msg-image-btn" aria-label="Open image"' + stored + ' ' + data + '>' + img + '</button>' +
+        (overlay || '') + (mediaMeta || '') + '</div>';
+}
+
+function _messageFilesHtml(msg, sending) {
+    return (msg.attachments || []).map(function(att) {
+        var name = att.unavailable ? 'Attachment unavailable' : (att.filename || 'file');
+        var save = !att.unavailable && att.stored_name && !sending
+            ? '<button type="button" class="ui-icon-btn ui-icon-btn--sm msg-file-save" data-stored-name="' + escapeHtml(att.stored_name) + '" ' +
+                'aria-label="Save ' + escapeHtml(name) + '" title="Save">' + RS.kit.icon('download') + '</button>'
+            : '';
+        return '<div class="msg-file"><span class="ui-tile">' + RS.kit.icon('file') + '</span>' +
+            '<span class="msg-file-text"><span class="msg-file-name">' + escapeHtml(name) + '</span>' +
+            (att.size ? '<span class="msg-file-size">' + escapeHtml(prettySize(att.size)) + '</span>' : '') + '</span>' + save + '</div>';
+    }).join('');
+}
+
+// One message: bubble (tinted when yours), time and mark on the last line, reactions under it.
+function _messageRowHtml(msg, prev, next, ctx) {
+    var isOut = msg.direction === 'outbound';
+    var id = escapeHtml(msg.id || '');
+    var gPrev = _messageSameGroup(prev, msg) && !(ctx.newlineId && msg.id === ctx.newlineId);
+    var gNext = _messageSameGroup(msg, next) && !(ctx.newlineId && next && next.id === ctx.newlineId);
+    var pos = gPrev && gNext ? ' msg-g-mid' : gPrev ? ' msg-g-last' : gNext ? ' msg-g-first' : '';
+    var paper = _messageIsPaper(msg);
+    var mark = paper ? _messagePaperChipHtml(msg, isOut) : (isOut ? _messageStateIconHtml(msg) : '');
+    var progressPercent = isOut ? _messageProgressPercent(msg) : null;
+    var canCancelSend = isOut && _messageCanCancelSend(msg);
+    var canCancelTransfer = isOut && _messageCanCancelTransfer(msg);
+    var kind = isOut && !paper ? _messageMarkKind(msg) : '';
+    // Earlier messages in a group keep a mark that needs you; settled ones show only on the last.
+    var exceptional = paper || kind === 'waiting' || kind === 'failed' || kind === 'sending' || kind === 'cancelled' || kind === 'rejected';
+
+    var audioHtml = msg.audio && window.RS && RS.voiceMemos ? RS.voiceMemos.renderAudio(msg.audio, msg) : '';
+    var body = _messageBodyHtml(msg, !!audioHtml);
+    var plain = _messageDisplayContent(msg, !!audioHtml);
+    var hasText = !!body.html;
+    var hasFiles = !!(msg.attachments && msg.attachments.length);
+    var imageOnly = !!msg.image && !hasText && !hasFiles && !audioHtml;
+    var emoji = hasText && !body.markdown && !msg.image && !hasFiles && !audioHtml && MSG_EMOJI_ONLY.test(String(plain).trim());
+    var showMeta = !gNext || exceptional || !!msg.image || !!audioHtml;
+    var imageCancels = canCancelTransfer && !!msg.image;
+    var meta = showMeta
+        ? '<span class="msg-meta">' +
+            (canCancelSend && !imageCancels ? '' : '<time class="msg-clock" title="' + escapeHtml(RS.kit.time.full(msg.timestamp)) + '">' + escapeHtml(RS.kit.time.clock(msg.timestamp)) + '</time>') +
+            _messageProgressMetaHtml(msg) + (canCancelSend && !imageCancels ? _messageInlineCancelHtml(msg) : '') + mark + '</span>'
+        : '';
+
+    var parts = '';
+    if (msg.reply_to_id || msg.reply_to_preview) {
+        var quoteName = _replyQuoteName(msg);
+        parts += '<button type="button" class="msg-quote" data-reply-id="' + escapeHtml(msg.reply_to_id || '') + '" ' +
+            'aria-label="' + escapeHtml(quoteName ? 'Go to the message from ' + quoteName : 'Go to the quoted message') + '">' +
+            (quoteName ? '<b>' + escapeHtml(quoteName) + '</b>' : '') + '<span>' + escapeHtml(msg.reply_to_preview || '') + '</span></button>';
+    }
+    if (msg.image) {
+        var overlay = imageCancels ? _messageSendCancelOverlayHtml(msg, progressPercent) : '';
+        var mediaMeta = imageOnly && !imageCancels && meta ? meta.replace('class="msg-meta"', 'class="msg-meta msg-meta--media"') : '';
+        parts += _messageImageHtml(msg, overlay, mediaMeta);
+    }
+    if (hasFiles) parts += _messageFilesHtml(msg, canCancelTransfer);
+    if (audioHtml) parts += audioHtml;
+    var textMeta = hasText && !audioHtml && !body.markdown ? meta : '';
+    if (hasText) {
+        parts += '<div class="msg-text' + (body.markdown ? ' md' : '') + (emoji ? ' msg-text--emoji' : '') + '">' + body.html + textMeta + '</div>';
+    }
+    if (!imageOnly && !textMeta && meta) parts += '<div class="msg-meta-row">' + meta + '</div>';
+
+    var bubbleClass = 'msg-bubble' + (imageOnly ? ' msg-bubble--media' : '') + (msg.image && !imageOnly ? ' msg-bubble--image' : '') +
+        (emoji ? ' msg-bubble--emoji' : '') + (audioHtml ? ' msg-bubble--voice' : '');
+    return '<div class="msg-row msg-row--' + (isOut ? 'out' : 'in') + pos + '">' +
+        '<div class="msg-col"><div class="' + bubbleClass + '" data-msg-id="' + id + '"' + (ctx.pointer ? ' tabindex="0"' : '') + '>' +
+            parts + '</div>' +
+            _messageReactionsHtml(msg, ctx.ourHash) + '</div></div>';
+}
+
 function renderConversation(options) {
     options = options || {};
     var container = document.getElementById('lxmf-messages');
@@ -3424,52 +4499,39 @@ function renderConversation(options) {
     options = _takeDeferredConversationRenderOptions(options);
     _dismissContextMenu({ restoreFocus: false, flushDeferredRender: false });
     _detachMessageLongPressHandlers();
-    _wireLxmfMessageScroll(container);
-    var scrollState = _captureLxmfMessageScrollState(container);
+    RS.chatScroll.wire(container);
+    _wireTranscript(container);
+    var scrollState = RS.chatScroll.capture(container);
+    var renderedImages = _captureLxmfRenderedImages(container);
 
-    var composeBar = document.getElementById('lxmf-compose-bar');
-    if (composeBar) composeBar.style.display = lxmfActiveContact ? '' : 'none';
-
-    var header = document.getElementById('lxmf-chat-header');
-    if (header) {
-        if (lxmfActiveContact) {
-            header.style.display = 'flex';
-            var contact = _lookupContactRecord(lxmfActiveContact);
-            var nameInfo = _conversationNameInfo(lxmfActiveContact, null, false);
-            document.getElementById('lxmf-chat-header-name').innerHTML = ratspeakDisplayNameHtml(nameInfo.name, lxmfActiveContact);
-
-            var avatarEl = document.getElementById('lxmf-contact-avatar');
-            if (avatarEl) {
-                avatarEl.innerHTML = identityAvatar(lxmfActiveContact, 40);
-            }
-            _applyChatHeaderPresence();
-            var addBtn = document.getElementById('lxmf-chat-add-contact-btn');
-            if (addBtn) {
-                addBtn.style.display = contact ? 'none' : '';
-            }
-        } else {
-            header.style.display = 'none';
-        }
+    var open = !!lxmfActiveContact;
+    var composer = document.getElementById('lxmf-composer');
+    if (composer) composer.hidden = !open;
+    var top = document.getElementById('lxmf-chat-top');
+    if (top) top.hidden = !open;
+    var chatArea = document.getElementById('lxmf-chat-area');
+    if (chatArea) chatArea.classList.toggle('has-conversation', open);
+    if (open) {
+        var header = document.getElementById('lxmf-chat-header');
+        if (header) header.style.display = '';
+        _renderChatHeaderName();
+        _applyChatHeaderPresence();
     }
+    if (RS.threads) RS.threads.render();
+    if (RS.rsnode) RS.rsnode.render();
     renderVoiceUi();
 
-    if (!lxmfActiveContact) {
-        container.innerHTML = '<div class="lxmf-empty">' +
-            '<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.15;"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>' +
-            '<span class="empty-state-primary">Your messages</span>' +
-            '<span class="empty-state-hint">Select a conversation or start a new one</span>' +
-        '</div>';
+    if (!open) {
+        container._rsNoConversationHtml = null;
+        _renderFirstRunDetail();
+        _syncJumpButton(container);
         return;
     }
+    container._rsNoConversationHtml = null;
 
     if (lxmfConversation.length === 0) {
-        var emptyNameInfo = _conversationNameInfo(lxmfActiveContact, null, false);
-        var emptyAvatar = (typeof identityAvatar === 'function') ? identityAvatar(lxmfActiveContact, 48) : '';
-        container.innerHTML = '<div class="lxmf-empty-conv">' +
-            '<div style="opacity:0.6;">' + emptyAvatar + '</div>' +
-            '<span class="lxmf-empty-conv-name">' + ratspeakDisplayNameHtml(emptyNameInfo.name, lxmfActiveContact) + '</span>' +
-            '<span class="lxmf-empty-conv-hint">This is the beginning of your encrypted conversation.</span>' +
-        '</div>';
+        container.innerHTML = _conversationIntroHtml(lxmfActiveContact);
+        _syncJumpButton(container);
         return;
     }
 
@@ -3477,166 +4539,54 @@ function renderConversation(options) {
         if (msg.reactions) _msgReactions[msg.id] = msg.reactions;
     });
 
-    var ourHash = lxmfIdentity ? (lxmfIdentity.hash || '') : '';
-
     var msgs = lxmfConversation;
+    var ctx = {
+        ourHash: lxmfIdentity ? (lxmfIdentity.hash || '') : '',
+        pointer: !_mobileMessageActionsUseLongPress(),
+        newlineId: _unreadMarkerFor(msgs)
+    };
     var htmlParts = [];
-    var lastDateLabel = '';
-
+    var lastDate = '';
     for (var mi = 0; mi < msgs.length; mi++) {
         var msg = msgs[mi];
-
-        var dateLabel = _formatDateLabel(msg.timestamp);
-        if (dateLabel !== lastDateLabel) {
-            htmlParts.push('<div class="msg-date-separator"><span>' + escapeHtml(dateLabel) + '</span></div>');
-            lastDateLabel = dateLabel;
+        var date = RS.kit.time.date(msg.timestamp);
+        if (date !== lastDate) {
+            htmlParts.push('<p class="ui-caption msg-day"><time title="' + escapeHtml(RS.kit.time.full(msg.timestamp)) + '">' + escapeHtml(date) + '</time></p>');
+            lastDate = date;
         }
-
-        // Group same-sender msgs <3 min apart for bubble-corner rounding.
-        var sameSenderAsPrev = (mi > 0) && msgs[mi - 1].direction === msg.direction &&
-            (msg.timestamp - msgs[mi - 1].timestamp < 180) && dateLabel === _formatDateLabel(msgs[mi - 1].timestamp);
-        var sameSenderAsNext = (mi < msgs.length - 1) && msgs[mi + 1].direction === msg.direction &&
-            (msgs[mi + 1].timestamp - msg.timestamp < 180) && _formatDateLabel(msgs[mi + 1].timestamp) === dateLabel;
-        var groupClass = '';
-        if (sameSenderAsPrev && sameSenderAsNext) groupClass = ' msg-group-middle';
-        else if (sameSenderAsPrev) groupClass = ' msg-group-last';
-        else if (sameSenderAsNext) groupClass = ' msg-group-first';
-
-        var isOut = msg.direction === 'outbound';
-        var bubbleClassBase = isOut ? 'lxmf-msg outbound' : 'lxmf-msg inbound';
-        var time = formatTime(msg.timestamp);
-        var stateIcon = isOut ? _messageStateIconHtml(msg) : '';
-        var progressPercent = isOut ? _messageProgressPercent(msg) : null;
-        var canCancelSend = isOut && _messageCanCancelSend(msg);
-        var canCancelTransfer = isOut && _messageCanCancelTransfer(msg);
-
-        var replyHtml = '';
-        if (msg.reply_to_id || msg.reply_to_preview) {
-            replyHtml = '<div class="msg-reply-quote" data-reply-id="' + escapeHtml(msg.reply_to_id || '') + '">' +
-                '<span class="reply-quote-bar"></span>' +
-                '<span class="reply-quote-text">' + escapeHtml(msg.reply_to_preview || '') + '</span>' +
-            '</div>';
+        if (ctx.newlineId && msg.id === ctx.newlineId) {
+            htmlParts.push('<div class="msg-newline" role="separator"><span>New messages</span></div>');
         }
-
-        var audioHtml = '';
-        if (msg.audio && window.RS && RS.voiceMemos) {
-            audioHtml = RS.voiceMemos.renderAudio(msg.audio, msg);
+        if (_messageIsNote(msg)) {
+            htmlParts.push('<div class="msg-note" data-msg-id="' + escapeHtml(msg.id || '') + '"><span>' +
+                escapeHtml(msg.content || '') + '</span><time>' + escapeHtml(RS.kit.time.clock(msg.timestamp)) + '</time></div>');
+            continue;
         }
-
-        var attachHtml = '';
-        if (msg.attachments && msg.attachments.length > 0) {
-            attachHtml = msg.attachments.map(function(att) {
-                var sizeStr = att.size ? prettySize(att.size) : '';
-                var nameHtml = att.unavailable
-                    ? '<span class="file-name">Attachment unavailable</span>'
-                    : att.stored_name
-                    ? '<a href="#" class="file-name rs-file-download" data-stored-name="' + escapeHtml(att.stored_name) + '">' + escapeHtml(att.filename || 'file') + '</a>'
-                    : '<span class="file-name">' + escapeHtml(att.filename || 'file') + '</span>';
-                return '<div class="file-transfer-info">' +
-                    '<span class="file-icon">\ud83d\udcce</span>' + nameHtml +
-                    '<span class="file-size">' + sizeStr + '</span>' +
-                '</div>';
-            }).join('');
-        }
-
-        var imageHtml = '';
-        var imageSendOverlay = '';
-        if (msg.image) {
-            var imageFilename = msg.image.filename || 'image';
-            var imageMime = msg.image.mime_type || msg.image.mime || '';
-            var imageSendingClass = canCancelTransfer ? ' is-sending' : '';
-            imageSendOverlay = canCancelTransfer ? _messageSendCancelOverlayHtml(msg, progressPercent) : '';
-            // stored_name \u2192 async fetch; object_url/data_url \u2192 local optimistic preview.
-            if (msg.image.unavailable) {
-                imageHtml = '<div class="file-transfer-info"><span class="file-icon">\ud83d\udcce</span>' +
-                    '<span class="file-name">Attachment unavailable</span></div>';
-            } else if (msg.image.stored_name) {
-                imageHtml = '<div class="lxmf-msg-image' + imageSendingClass + '">' +
-                    '<button type="button" class="lxmf-image-button" aria-label="Open image" ' +
-                    'data-stored-name="' + escapeHtml(msg.image.stored_name) + '" ' +
-                    'data-filename="' + escapeHtml(imageFilename) + '" ' +
-                    'data-mime="' + escapeHtml(imageMime) + '">' +
-                    '<img data-stored-name="' + escapeHtml(msg.image.stored_name) + '" alt="Image" ' +
-                    'data-filename="' + escapeHtml(imageFilename) + '" ' +
-                    'data-mime="' + escapeHtml(imageMime) + '" ' +
-                    'class="lxmf-clickable-img rs-lazy-image">' +
-                    '</button>' +
-                    imageSendOverlay +
-                '</div>';
-            } else if (msg.image.object_url || msg.image.data_url) {
-                var localImageUrl = msg.image.object_url || msg.image.data_url;
-                imageHtml = '<div class="lxmf-msg-image' + imageSendingClass + '">' +
-                    '<button type="button" class="lxmf-image-button" aria-label="Open image" ' +
-                    'data-filename="' + escapeHtml(imageFilename) + '" ' +
-                    'data-mime="' + escapeHtml(imageMime) + '">' +
-                    '<img src="' + escapeHtml(localImageUrl) + '" alt="Image" class="lxmf-clickable-img" ' +
-                    'data-filename="' + escapeHtml(imageFilename) + '" ' +
-                    'data-mime="' + escapeHtml(imageMime) + '">' +
-                    '</button>' +
-                    imageSendOverlay +
-                '</div>';
-            }
-        }
-
-        var reactionHtml = '';
-        var reactions = _msgReactions[msg.id] || [];
-        if (reactions.length > 0) {
-            var grouped = {};
-            reactions.forEach(function(r) {
-                if (!grouped[r.emoji]) grouped[r.emoji] = [];
-                grouped[r.emoji].push(r.sender);
-            });
-            reactionHtml = '<div class="msg-reactions">';
-            Object.keys(grouped).forEach(function(emoji) {
-                var count = grouped[emoji].length;
-                var isMine = grouped[emoji].indexOf(ourHash) !== -1;
-                var reactionLabel = (isMine ? 'Remove' : 'Add') + ' ' + emoji +
-                    ' reaction' + (count > 1 ? ', ' + count + ' reactions' : '');
-                reactionHtml += '<button type="button" class="reaction-pill' + (isMine ? ' mine' : '') + '" ' +
-                    'data-emoji="' + escapeHtml(emoji) + '" data-msg-id="' + escapeHtml(msg.id) + '" ' +
-                    'aria-pressed="' + (isMine ? 'true' : 'false') + '" aria-label="' + escapeHtml(reactionLabel) + '">' +
-                    '<span aria-hidden="true">' + escapeHtml(emoji) + (count > 1 ? ' ' + count : '') + '</span></button>';
-            });
-            reactionHtml += '</div>';
-        }
-
-        // Strip the `[File: ...]` fallback suffix when we have structured payload.
-        var displayContent = _messageDisplayContent(msg, !!audioHtml);
-
-        var hasReactions = reactionHtml ? ' has-reactions' : '';
-        var hasImage = !!imageHtml;
-        var hasAttachment = !!attachHtml;
-        var mobileMessageActions = _mobileMessageActionsUseLongPress();
-        var messageActionsClass = 'msg-actions-trigger' +
-            (mobileMessageActions ? ' msg-actions-trigger-mobile-hidden' : '');
-        var metaHtml = _messageProgressMetaHtml(msg) +
-            '<button type="button" class="' + messageActionsClass + '" data-msg-id="' + escapeHtml(msg.id || '') + '" ' +
-                'aria-label="More actions for this message" aria-haspopup="dialog" aria-expanded="false">' +
-                _messageActionIcon('more') +
-            '</button>' +
-            (canCancelSend ? _messageInlineCancelHtml(msg) : '<span class="msg-time">' + time + '</span>') +
-            stateIcon;
-        var bubbleClass = bubbleClassBase +
-            (hasImage ? ' msg-has-image' : '') +
-            (hasImage && !displayContent && !hasAttachment ? ' msg-image-only' : '');
-        htmlParts.push('<div class="msg-row' + (isOut ? ' outbound' : ' inbound') + hasReactions + groupClass + '">' +
-            '<div class="' + bubbleClass + '" data-msg-id="' + escapeHtml(msg.id || '') + '">' +
-                replyHtml +
-                imageHtml +
-                (displayContent ? '<div class="lxmf-msg-content">' + linkifyMessageText(displayContent) + '</div>' : '') +
-                audioHtml +
-                attachHtml +
-                '<div class="lxmf-msg-meta">' + metaHtml + '</div>' +
-            '</div>' +
-            reactionHtml +
-        '</div>');
+        htmlParts.push(_messageRowHtml(msg, msgs[mi - 1], msgs[mi + 1], ctx));
     }
     container.innerHTML = htmlParts.join('');
+    RS.bubbleFit.fit(container);
+    // Preserve decoded images before restoring scroll. Replacing them with
+    // empty placeholders temporarily shrinks the transcript on every progress
+    // event and can clamp its scroll offset to a much earlier message.
+    _restoreLxmfRenderedImages(container, renderedImages);
     if (window.RS && RS.voiceMemos && typeof RS.voiceMemos.hydratePlayers === 'function') {
         RS.voiceMemos.hydratePlayers(container);
     }
-    var shouldPinMessages = _applyLxmfMessageScrollAfterRender(container, scrollState, options);
-    _watchLxmfImagesForBottomPin(container, shouldPinMessages);
+    var shouldPinMessages;
+    var line = container.querySelector('.msg-newline');
+    if (line && _unreadMarker && !_unreadMarker.placed && options.forceScrollBottom) {
+        // The chat opens at the first unread message when the new ones fill more than the view.
+        _unreadMarker.placed = true;
+        var target = Math.max(0, line.offsetTop - 16);
+        if (target + container.clientHeight < container.scrollHeight - 1) {
+            RS.chatScroll.restore(container, { scrollTop: target, followLatest: false });
+            shouldPinMessages = false;
+        }
+    }
+    if (shouldPinMessages === undefined) shouldPinMessages = RS.chatScroll.applyAfterRender(container, scrollState, options);
+    RS.chatScroll.watchImages(container, shouldPinMessages);
+    if (shouldPinMessages) _jumpNewIds = [];
 
     // Swap cached images immediately; hydrate uncached media only when it is
     // near the viewport. Fetches are single-flight and globally bounded.
@@ -3650,73 +4600,59 @@ function renderConversation(options) {
                 if (cachedFile.filename) img.setAttribute('data-filename', cachedFile.filename);
                 if (cachedFile.mime) img.setAttribute('data-mime', cachedFile.mime);
             }
-            img.src = cachedUrl;
+            if (img.getAttribute('src') !== cachedUrl) img.src = cachedUrl;
             return;
         }
         _observeImageHydration(img, name);
     });
 
-    // Attachment click → save via IPC (no HTTP endpoint to download from).
-    container.querySelectorAll('a.rs-file-download[data-stored-name]').forEach(function(link) {
-        link.addEventListener('click', function(e) {
-            e.preventDefault();
-            if (_consumePendingMessageHoldActivation(e, this)) return;
-            var name = this.getAttribute('data-stored-name');
-            if (!name) return;
-            RS.saveFile(name).then(function(saved) {
-                if (saved !== false && typeof showToast === 'function') showToast('Saved', 'toast-success', 2200);
-            }).catch(function(err) {
-                if (typeof showToast === 'function') {
-                    showToast('Could not download: ' + (err.message || err.code || 'unknown error'), 'toast-error', 4000);
-                } else {
-                    window.RS.diag('error', '[lxmf] file download failed:', name, err);
-                }
-            });
-        });
-    });
-
-    container.querySelectorAll('.lxmf-send-cancel, .msg-send-cancel-inline').forEach(function(btn) {
-        _bindMessageFocusPreservingActivation(btn, function() {
-            _cancelLxmfSend(btn.getAttribute('data-msg-id'));
-        });
-    });
-
-    container.querySelectorAll('.lxmf-clickable-img').forEach(function(img) {
-        img.addEventListener('click', function(e) {
-            if (_consumePendingMessageHoldActivation(e, this)) return;
-            e.stopPropagation();
-            if (typeof openImageViewer === 'function') openImageViewer(this);
-        });
+    _bindMessageSpoilers(container);
+    _bindMessageCodeBlocks(container);
+    var pointer = document.documentElement.dataset.inputModality !== 'touch';
+    container.querySelectorAll('.rs-message-link.md-link[data-url]').forEach(function(link) {
+        if (!pointer) return;
+        var linkTarget = rsLinkTarget(link.getAttribute('data-url'));
+        if (linkTarget) {
+            var p = linkTarget.parts;
+            link.title = p.scheme + p.www + p.host + p.port + p.rest;
+        }
     });
 
     container.querySelectorAll('.rs-message-link[data-url]').forEach(function(link) {
+        // Middle-click must not bypass the warning or autoscroll.
+        link.addEventListener('mousedown', function(e) {
+            if (e.button === 1) e.preventDefault();
+        });
+        link.addEventListener('auxclick', function(e) {
+            if (e.button !== 1) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (_messageLinkActivationAllowed(this) && !this.closest('.md-spoiler:not(.is-revealed)')) {
+                _confirmExternalLink(this.getAttribute('data-url'), this);
+            }
+        });
         link.addEventListener('click', function(e) {
             e.preventDefault();
             e.stopPropagation();
             if (_consumePendingMessageHoldActivation(e, this)) return;
             if (!_messageLinkActivationAllowed(this)) return;
+            var covered = this.closest('.md-spoiler:not(.is-revealed)');
+            if (covered) {
+                _revealMessageSpoiler(covered);
+                return;
+            }
             var url = this.getAttribute('data-url');
-            if (url && window.RS && typeof RS.openExternalUrl === 'function') {
-                RS.openExternalUrl(url).catch(function(err) {
-                    showToast('Could not open link: ' + ((err && err.message) || 'error'), 'toast-error', 3500);
-                });
-            }
+            if (url) _confirmExternalLink(url, this);
         });
     });
 
-    container.querySelectorAll('.msg-retry-btn').forEach(function(btn) {
-        btn.addEventListener('click', function() {
-            var dest = this.getAttribute('data-dest');
-            var content = this.getAttribute('data-content');
-            if (dest && content) {
-                RS.invoke('send_lxmf_message', { args: { dest_hash: dest, content: content, delivery_method: 'auto' } }).catch(function() {});
-                this.disabled = true;
-                this.textContent = 'Retrying...';
-            }
+    container.querySelectorAll('.msg-cancel').forEach(function(btn) {
+        _bindMessageFocusPreservingActivation(btn, function() {
+            _cancelLxmfSend(btn.getAttribute('data-msg-id'));
         });
     });
 
-    container.querySelectorAll('.reaction-pill').forEach(function(pill) {
+    container.querySelectorAll('.msg-react').forEach(function(pill) {
         _bindMessageFocusPreservingActivation(pill, function(e) {
             var emoji = this.getAttribute('data-emoji');
             var msgId = this.getAttribute('data-msg-id');
@@ -3729,57 +4665,41 @@ function renderConversation(options) {
         }.bind(pill));
     });
 
-    container.querySelectorAll('.msg-actions-trigger').forEach(function(trigger) {
-        _bindMessageFocusPreservingActivation(trigger, function(event) {
-            var msgId = trigger.getAttribute('data-msg-id');
-            var bubble = trigger.closest('.lxmf-msg');
+    container.querySelectorAll('button.msg-mark').forEach(function(markBtn) {
+        _bindMessageFocusPreservingActivation(markBtn, function(event) {
+            if (_consumePendingMessageHoldActivation(event, markBtn)) return;
+            var msgId = markBtn.getAttribute('data-msg-id');
             var msgData = lxmfConversation.find(function(m) { return m.id === msgId; });
-            if (!bubble || !msgData) return;
-            var rect = trigger.getBoundingClientRect();
-            _showMsgContextMenu(msgData, rect.left + (rect.width / 2), rect.bottom, bubble, trigger, {
+            if (!msgData) return;
+            if (markBtn.classList.contains('msg-mark--paper')) {
+                _openPaperMessageShare(msgData);
+                return;
+            }
+            if (_activeContextMenu && _activeContextMenu.trigger === markBtn) {
+                _dismissContextMenu();
+                return;
+            }
+            if (_openDeliveryDetails(msgData, markBtn)) {
+                markBtn.setAttribute('aria-expanded', 'true');
+                return;
+            }
+            var bubble = markBtn.closest('.msg-bubble');
+            var rect = markBtn.getBoundingClientRect();
+            _showMsgContextMenu(msgData, rect.left + (rect.width / 2), rect.bottom, bubble, markBtn, {
                 focusDialog: _messageActivationExpectsFocus(event),
+                anchor: markBtn,
             });
         });
     });
 
-    container.querySelectorAll('.msg-reply-quote').forEach(function(quote) {
-        quote.addEventListener('click', function(e) {
-            if (_consumePendingMessageHoldActivation(e, this)) return;
-            var targetId = this.getAttribute('data-reply-id');
-            if (!targetId) return;
-            var targetEl = container.querySelector('[data-msg-id="' + targetId + '"]');
-            if (targetEl) {
-                var scrollBlock = isCompactLayout() ? 'nearest' : 'center';
-                setTimeout(function() {
-                    targetEl.scrollIntoView({ behavior: 'smooth', block: scrollBlock });
-                }, 100);
-                targetEl.classList.add('msg-highlight');
-                setTimeout(function() { targetEl.classList.remove('msg-highlight'); }, 1500);
-            }
-        });
-    });
-
-    container.querySelectorAll('.lxmf-msg').forEach(function(bubble) {
+    container.querySelectorAll('.msg-bubble').forEach(function(bubble) {
         bubble.addEventListener('mousedown', function(e) {
             if (e.button !== 2) return;
             _rememberMessagePointerContextSelection(e, this);
         });
-        bubble.addEventListener('keydown', function(e) {
-            if (!(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) return;
-            e.preventDefault();
-            var msgId = this.getAttribute('data-msg-id');
-            var msgData = lxmfConversation.find(function(m) { return m.id === msgId; });
-            if (!msgData) return;
-            var trigger = this.querySelector('.msg-actions-trigger');
-            var rect = (trigger || this).getBoundingClientRect();
-            _showMsgContextMenu(msgData, rect.left + (rect.width / 2), rect.bottom, this, trigger, {
-                focusDialog: true,
-            });
-        });
         if (window.RS && RS.gestures && typeof RS.gestures.attachLongPress === 'function') {
             var detachLongPress = RS.gestures.attachLongPress(bubble, {
                 duration: 500,
-                moveCancelPx: 12,
                 excludeZone: function(touch) {
                     return _messageElevatedTextStartsNativeSelection(touch, bubble) ||
                         _messageTouchStartsDirectControl(touch, bubble);
@@ -3796,7 +4716,9 @@ function renderConversation(options) {
                     var msgData = lxmfConversation.find(function(m) { return m.id === msgId; });
                     if (!msgData) return;
                     _armPendingMessageHoldActivation(bubble, msgId, touch);
-                    _showMsgContextMenu(msgData, touch.clientX, touch.clientY, bubble);
+                    _showMsgContextMenu(msgData, touch.clientX, touch.clientY, bubble, null, {
+                        linkUrl: _messageLinkUrlAt(touch.target),
+                    });
                 }
             });
             if (typeof detachLongPress === 'function') _messageLongPressDetachFns.push(detachLongPress);
@@ -3811,9 +4733,6 @@ function renderConversation(options) {
         });
         bubble.addEventListener('contextmenu', function(e) {
             var target = e.target;
-            // Pointer users retain the browser's link menu. Touch links use the
-            // same message action sheet as the rest of the bubble; otherwise a
-            // link-only message would have no practical reaction/reply target.
             var selectionExistedBeforePointer = _consumeMessagePointerContextSelection(this);
             var disposition = _messageContextMenuDisposition(
                 target,
@@ -3830,71 +4749,17 @@ function renderConversation(options) {
             var msgData = lxmfConversation.find(function(m) { return m.id === msgId; });
             if (msgData) {
                 var focusDialog = document.documentElement.dataset.inputModality !== 'touch';
-                var trigger = focusDialog ? this.querySelector('.msg-actions-trigger') : null;
-                _showMsgContextMenu(msgData, e.clientX, e.clientY, this, trigger, {
+                _showMsgContextMenu(msgData, e.clientX, e.clientY, this, focusDialog ? this : null, {
                     focusDialog: focusDialog,
+                    linkUrl: _messageLinkUrlAt(target),
                 });
             }
         });
     });
 
+    _applyMessageSelection();
+    _syncJumpButton(container);
 }
-
-(function() {
-    var searchInput = document.getElementById('msg-search-input');
-    var searchResults = document.getElementById('msg-search-results');
-    var convoList = document.getElementById('lxmf-conversations-list');
-    if (!searchInput) return;
-
-    var searchTimer = null;
-    searchInput.addEventListener('input', function() {
-        var q = this.value.trim();
-        if (searchTimer) clearTimeout(searchTimer);
-        if (q.length < 2) {
-            if (searchResults) searchResults.style.display = 'none';
-            if (convoList) convoList.style.display = '';
-            return;
-        }
-        searchResults.innerHTML = '<div class="lxmf-empty">Searching...</div>';
-        searchResults.style.display = 'block';
-        if (convoList) convoList.style.display = 'none';
-        searchTimer = setTimeout(function() {
-            RS.invoke('api_search_messages', { q: q })
-                .then(function(results) {
-                    if (!results || results.length === 0) {
-                        searchResults.innerHTML = '<div class="lxmf-empty">No results found.</div>';
-                    } else {
-                        searchResults.innerHTML = results.map(function(msg) {
-                            var other = msg.direction === 'inbound' ? msg.source : msg.destination;
-                            var preview = (msg.content || '').substring(0, 80);
-                            var time = formatTime(msg.timestamp);
-                            var otherLabel = typeof shortHash === 'function' ? shortHash(other, 8, 4) : other.substring(0, 12) + '...';
-                            return '<div class="lxmf-convo-item" data-hash="' + escapeHtml(other) + '">' +
-                                '<div class="convo-name">' + escapeHtml(otherLabel) + '</div>' +
-                                '<div class="convo-preview">' + escapeHtml(preview) + '</div>' +
-                                '<div class="convo-time">' + time + '</div>' +
-                            '</div>';
-                        }).join('');
-                        searchResults.querySelectorAll('.lxmf-convo-item').forEach(function(item) {
-                            item.addEventListener('click', function() {
-                                var hash = this.getAttribute('data-hash');
-                                if (hash) openConversationWith(hash);
-                                searchInput.value = '';
-                                searchResults.style.display = 'none';
-                                if (convoList) convoList.style.display = '';
-                            });
-                        });
-                    }
-                }).catch(function(err) {
-                    window.RS.diag('error', 'Message search failed:', err);
-                    searchResults.innerHTML = '<div class="lxmf-empty">Search failed.</div>';
-                });
-        }, 300);
-    });
-    searchInput.addEventListener('keydown', function(e) {
-        if (e.key === 'Enter') { e.preventDefault(); this.blur(); }
-    });
-})();
 
 // Must match backend out_<uuid> format so the round-trip preserves msg_id.
 function generateMsgId() {
@@ -3905,9 +4770,36 @@ function generateMsgId() {
     return 'out_' + hex;
 }
 
+// Message titles (Settings › General): a Title line above the message, off by default.
+var _lxmfTitlesOn = false;
+(RS.uiStateListeners = RS.uiStateListeners || []).push(function(data) {
+    if (data.message_titles === undefined) return;
+    _lxmfTitlesOn = !!data.message_titles;
+    _syncLxmfTitleField();
+});
+
+function _lxmfTitleField() { return document.getElementById('lxmf-title'); }
+
+// A node reads commands as plain text, so its chat has no Title.
+function _syncLxmfTitleField() {
+    var title = _lxmfTitleField();
+    if (!title) return;
+    var shown = _lxmfTitlesOn && !(RS.rsnode && lxmfActiveContact && RS.rsnode.isDevice(lxmfActiveContact));
+    if (title.hidden === !shown) return;
+    if (!shown && document.activeElement === title) _focusLxmfComposerInput(document.getElementById('lxmf-input'));
+    title.hidden = !shown;
+    if (title.nextElementSibling) title.nextElementSibling.hidden = !shown;
+    if (!shown) title.value = '';
+}
+
+function _lxmfTitleValue() {
+    var title = _lxmfTitleField();
+    return title && !title.hidden ? title.value.trim() : '';
+}
+
 function _captureLxmfSendFocusState() {
     var input = document.getElementById('lxmf-input');
-    if (RS.composer) RS.composer.captureFocus(input);
+    if (RS.composer) RS.composer.captureFocus(input, _isLxmfComposerFocused());
 }
 
 function _consumeLxmfSendFocusState(input) {
@@ -3925,7 +4817,8 @@ function _focusLxmfComposerInput(input) {
 
 function _isLxmfComposerFocused() {
     var input = document.getElementById('lxmf-input');
-    return !!(input && document.activeElement === input);
+    var active = document.activeElement;
+    return !!(active && (active === input || active === _lxmfTitleField()));
 }
 
 function _shouldPreserveLxmfComposerKeyboard() {
@@ -3935,7 +4828,7 @@ function _shouldPreserveLxmfComposerKeyboard() {
 function _restoreLxmfComposerKeyboard(shouldRestore) {
     if (!shouldRestore) return;
     var input = document.getElementById('lxmf-input');
-    if (!input || document.activeElement === input) return;
+    if (!input || _isLxmfComposerFocused()) return;
     setTimeout(function() {
         if (document.body.classList.contains('view-chat-detail') || lxmfActiveContact) {
             _focusLxmfComposerInput(input);
@@ -3949,20 +4842,115 @@ function _finishLxmfComposerSend(input, shouldRestoreFocus, targetHash) {
     input.value = '';
     input.style.height = '';
     input.scrollTop = 0;
-    delete _lxmfDrafts[targetHash];
+    delete _lxmfDrafts[_activeConversationKey()];
+    delete _lxmfTitleDrafts[_activeConversationKey()];
+    var title = _lxmfTitleField();
+    if (title) title.value = '';
     if (shouldRestoreFocus) {
         _focusLxmfComposerInput(input);
     } else if (document.activeElement === input) {
         input.blur();
     }
     var counter = document.getElementById('lxmf-char-count');
-    if (counter) { counter.textContent = ''; counter.className = 'lxmf-char-count'; counter.style.display = 'none'; }
+    if (counter) { counter.textContent = ''; counter.classList.remove('is-over'); counter.hidden = true; }
     if (window.RS && RS.voiceMemos) RS.voiceMemos.syncComposer();
 }
 
-function _markOptimisticMessageFailed(clientMsgId, error, targetHash) {
+// A send outlives Ratspeak Core going away: once it is back, the same
+// client id finds the message the first attempt made, or sends it now, and a
+// first attempt still running is asked again. The identity hash keeps the
+// host from sending it from any other identity.
+var SEND_RETRY_WINDOW_MS = 120000;
+var SEND_RETRY_PAUSE_MS = 1000;
+
+function _sendIdentityHash() {
+    if (lxmfIdentity && lxmfIdentity.identity_hash) return lxmfIdentity.identity_hash;
+    var active = typeof activeIdentity === 'function' ? activeIdentity() : null;
+    return (active && active.hash) || null;
+}
+
+function _untilHostReady(ms, error) {
+    var ready = RS.hostState && RS.hostState.whenReady ? RS.hostState.whenReady() : Promise.resolve();
+    return new Promise(function(resolve, reject) {
+        var timer = setTimeout(function() { reject(error); }, Math.max(0, ms));
+        ready.then(function() {
+            clearTimeout(timer);
+            resolve();
+        });
+    });
+}
+
+function _invokeSend(command, args, owner) {
+    var started = Date.now();
+    var payload = Object.assign({ identity_hash: _sendIdentityHash() }, args);
+    function attempt() {
+        return RS.invoke(command, { args: payload }).catch(function(error) {
+            var remaining = SEND_RETRY_WINDOW_MS - (Date.now() - started);
+            var retryable = error && (error.code === 'host_unavailable' || error.code === 'send_in_progress');
+            if (!retryable || !payload.client_msg_id ||
+                    remaining <= 0 || (owner && !_conversationOwnerIdentityIsCurrent(owner))) {
+                throw error;
+            }
+            return new Promise(function(resolve) { setTimeout(resolve, SEND_RETRY_PAUSE_MS); })
+                .then(function() { return _untilHostReady(remaining - SEND_RETRY_PAUSE_MS, error); })
+                .then(function() {
+                    if (owner && !_conversationOwnerIdentityIsCurrent(owner)) throw error;
+                    return attempt();
+                });
+        });
+    }
+    return attempt();
+}
+
+// The optimistic row becomes the host's message; if a reload already brought
+// that message in, the optimistic copy goes.
+function _adoptCanonicalMessageId(messages, clientMsgId, serverMsgId) {
+    var optimistic = -1;
+    var canonical = false;
+    for (var i = 0; i < messages.length; i++) {
+        if (!messages[i]) continue;
+        if (messages[i].id === clientMsgId) optimistic = i;
+        else if (messages[i].id === serverMsgId) canonical = true;
+    }
+    if (optimistic === -1) return false;
+    if (canonical) messages.splice(optimistic, 1);
+    else messages[optimistic].id = serverMsgId;
+    return true;
+}
+
+// A send's row takes the file the host stored, so it shows and saves the host's copy.
+function _adoptStoredFile(messages, msgId, file) {
+    if (!file || !file.stored_name) return false;
+    for (var i = 0; i < messages.length; i++) {
+        var msg = messages[i];
+        if (!msg || msg.id !== msgId) continue;
+        if (msg.image) {
+            if (msg.image.stored_name === file.stored_name) return false;
+            msg.image.stored_name = file.stored_name;
+            if (file.filename) msg.image.filename = file.filename;
+        } else {
+            var size = msg.attachments && msg.attachments[0] && msg.attachments[0].size;
+            msg.attachments = [{ filename: file.filename, stored_name: file.stored_name, size: size }];
+        }
+        return true;
+    }
+    return false;
+}
+
+// Once the stored copy shows, its row lets go of the send's preview.
+function _dropImagePreview(name) {
+    var lists = [lxmfConversation];
+    Object.keys(_conversationCache).forEach(function(key) { lists.push(_conversationCache[key]); });
+    lists.forEach(function(list) {
+        (list || []).forEach(function(msg) {
+            if (msg && msg.image && msg.image.stored_name === name) delete msg.image.preview_url;
+        });
+    });
+}
+
+function _markOptimisticMessageFailed(clientMsgId, error, targetHash, thread) {
     targetHash = _canonicalConversationHash(targetHash || lxmfActiveContact);
-    var target = _conversationMessagesFor(targetHash);
+    var target = _conversationMessagesFor(targetHash, thread);
     for (var i = 0; i < target.messages.length; i++) {
         if (target.messages[i] && target.messages[i].id === clientMsgId) {
             target.messages[i].state = 'failed';
@@ -3974,6 +4962,14 @@ function _markOptimisticMessageFailed(clientMsgId, error, targetHash) {
     if (target.active) renderConversation();
     if (typeof showToast === 'function') {
         showToast((error && error.message) || 'Attachment could not be sent', 'toast-error', 4500);
+    }
+}
+
+// The host answers every send it ran with a step event; one it never ran
+// (it stayed away past the retry window) fails here.
+function _markUnreachedSendFailed(clientMsgId, error, targetHash, owner) {
+    if (error && error.code === 'host_unavailable' && _conversationOwnerIdentityIsCurrent(owner)) {
+        _markOptimisticMessageFailed(clientMsgId, error, targetHash, owner && owner.thread);
     }
 }
 
@@ -3993,14 +4989,44 @@ function _cancelStagedAttachmentToken(stageToken) {
     });
 }
 
-function sendLxmfMessage(deliveryMethod) {
+var COMPOSER_FORMAT_KEYS = { b: '**', i: '*', e: '`' };
+
+function _composerFormatMarker(e) {
+    if (!(window.RS && RS.markdown) || e.altKey || e.isComposing) return null;
+    var mod = /Mac|iPhone|iPad/.test(navigator.platform || '') ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    if (!mod) return null;
+    var key = (e.key || '').toLowerCase();
+    if (e.shiftKey) return key === 'x' ? '~~' : null;
+    return COMPOSER_FORMAT_KEYS[key] || null;
+}
+
+// Formatting sets LXMF FIELD_RENDERER = Markdown; plain text goes out untouched.
+function _prepareComposedMessage(text) {
+    if (!text || !(window.RS && RS.markdown)) return { content: text, renderer: null, preview: text };
+    var prepared = RS.markdown.prepare(text, { links: _messageLinkRanges });
+    if (!prepared.markdown) return { content: text, renderer: null, preview: text };
+    return {
+        content: prepared.content,
+        renderer: RS.markdown.RENDERER,
+        preview: RS.markdown.strip(prepared.content),
+    };
+}
+
+function sendLxmfMessage(deliveryMethod, shareContext) {
     if (!lxmfActiveContact) return;
+    if (!shareContext && RS.textShares && RS.textShares.interceptSend(deliveryMethod)) return;
     var sendOwner = _conversationOwnerSnapshot();
     var targetHash = sendOwner.hash;
     var input = document.getElementById('lxmf-input');
     if (!input) return;
     var shouldRestoreComposerFocus = _consumeLxmfSendFocusState(input);
-    var text = input.value.trim();
+    var title = _lxmfTitleValue();
+    // A node reads commands as plain text.
+    var composed = RS.rsnode && RS.rsnode.isDevice(targetHash)
+        ? { content: input.value.trim(), renderer: null, preview: input.value.trim() }
+        : _prepareComposedMessage(input.value.trim());
+    var text = composed.content;
+    var renderer = composed.renderer;
     var chosenDelivery = _deliveryPrefOrAuto(deliveryMethod);
     var maxMessageBytes = lxmfLimits.max_message_bytes || 134217727;
     if (text && _utf8ByteLength(text) > maxMessageBytes) {
@@ -4021,7 +5047,6 @@ function sendLxmfMessage(deliveryMethod) {
         }
         var attachMsgId = generateMsgId();
         var isImage = pendingAttachment.inline_image === true;
-        var optimisticImageUrl = isImage ? pendingAttachment.preview_url : null;
         pendingAttachment.stage_promise.then(function(stageToken) {
             if (!stageToken) throw pendingAttachment.stage_error || new Error('Attachment staging failed');
             if (!_conversationOwnerIsCurrent(sendOwner)) {
@@ -4030,33 +5055,43 @@ function sendLxmfMessage(deliveryMethod) {
                 });
             }
             pendingAttachment.staging_token = null;
-            return RS.invoke('send_lxmf_with_staged_attachment', {
-                args: {
+            function sendStaged(token) {
+                return _invokeSend('send_lxmf_with_staged_attachment', {
                     dest_hash: targetHash,
                     content: text,
+                    title: title,
                     delivery_method: chosenDelivery,
                     client_msg_id: attachMsgId,
-                    staging_token: stageToken,
-                }
+                    renderer: renderer,
+                    staging_token: token,
+                    thread: sendOwner.thread || null,
+                }, sendOwner);
+            }
+            var restage = pendingAttachment.restage;
+            pendingAttachment.restage = null;
+            return _sendStagedOnce(stageToken, restage, sendStaged, function() {
+                return _conversationOwnerIsCurrent(sendOwner);
             });
         }).then(function(resp) {
             _handleLxmfSendAccepted(resp, attachMsgId, targetHash, sendOwner);
-        }).catch(function(error) {
-            if (_conversationOwnerIdentityIsCurrent(sendOwner)) {
-                _markOptimisticMessageFailed(attachMsgId, error, targetHash);
+            if (shareContext && RS.textShares) {
+                if (resp && resp.msg_id && !resp.cancelled) RS.textShares.accepted(shareContext);
+                else RS.textShares.failed(shareContext);
             }
-        }).finally(function() {
-            if (optimisticImageUrl) {
-                setTimeout(function() {
-                    try { URL.revokeObjectURL(optimisticImageUrl); } catch (_) {}
-                }, 60000);
+        }).catch(function(error) {
+            if (shareContext && RS.textShares) RS.textShares.failed(shareContext);
+            if (_conversationOwnerIdentityIsCurrent(sendOwner)) {
+                _markOptimisticMessageFailed(attachMsgId, error, targetHash, sendOwner.thread);
             }
         });
 
         var attachmentWasActive = _appendConversationMessage(targetHash, {
             id: attachMsgId,
+            thread: sendOwner.thread,
             direction: 'outbound',
             content: text,
+            title: title,
+            renderer: renderer,
             timestamp: Date.now() / 1000,
             state: 'sending',
             delivery_method: _optimisticDeliveryMethod(chosenDelivery),
@@ -4065,12 +5100,12 @@ function sendLxmfMessage(deliveryMethod) {
                 mime_type: pendingAttachment.mime,
                 size: pendingAttachment.size,
                 filename: pendingAttachment.name,
-                object_url: pendingAttachment.preview_url,
+                preview_url: pendingAttachment.preview_url,
             } : null,
         });
 
         // Capture before clearPendingFile() wipes pending state.
-        var attachPreview = text || (isImage ? 'Photo' : pendingAttachment.name);
+        var attachPreview = composed.preview || (isImage ? 'Photo' : pendingAttachment.name);
         pendingAttachment.preview_url = null;
         pendingAttachment.detached_for_send = true;
         clearPendingFile();
@@ -4078,6 +5113,7 @@ function sendLxmfMessage(deliveryMethod) {
         _updateConversationPreview(targetHash, attachPreview, Date.now() / 1000);
         loadConversations();
         _finishLxmfComposerSend(input, shouldRestoreComposerFocus, targetHash);
+        if (shareContext && RS.textShares) RS.textShares.dispatched(shareContext);
         return;
     }
 
@@ -4086,22 +5122,28 @@ function sendLxmfMessage(deliveryMethod) {
     var msgId = generateMsgId();
 
     if (_replyTarget) {
-        RS.invoke('send_lxmf_reply', {
-            args: {
-                dest_hash: targetHash,
-                content: text,
-                delivery_method: chosenDelivery,
-                reply_to_id: _replyTarget.id,
-                reply_to_preview: _replyTarget.content,
-                client_msg_id: msgId,
-            }
-        }).then(function(resp) {
+        _invokeSend('send_lxmf_reply', {
+            dest_hash: targetHash,
+            content: text,
+            title: title,
+            delivery_method: chosenDelivery,
+            reply_to_id: _replyTarget.id,
+            reply_to_preview: _replyTarget.content,
+            client_msg_id: msgId,
+            renderer: renderer,
+            thread: sendOwner.thread || null,
+        }, sendOwner).then(function(resp) {
             _handleLxmfSendAccepted(resp, msgId, targetHash, sendOwner);
-        }).catch(function() {});
+        }).catch(function(error) {
+            _markUnreachedSendFailed(msgId, error, targetHash, sendOwner);
+        });
         var replyWasActive = _appendConversationMessage(targetHash, {
             id: msgId,
+            thread: sendOwner.thread,
             direction: 'outbound',
             content: text,
+            title: title,
+            renderer: renderer,
             timestamp: Date.now() / 1000,
             state: 'sending',
             delivery_method: _optimisticDeliveryMethod(chosenDelivery),
@@ -4110,35 +5152,137 @@ function sendLxmfMessage(deliveryMethod) {
         });
         clearReplyTarget();
         if (replyWasActive) renderConversation({ forceScrollBottom: true });
-        _updateConversationPreview(targetHash, text, Date.now() / 1000);
+        _updateConversationPreview(targetHash, composed.preview, Date.now() / 1000);
         loadConversations();
         _finishLxmfComposerSend(input, shouldRestoreComposerFocus, targetHash);
         return;
     }
 
-    RS.invoke('send_lxmf_message', {
-        args: {
-            dest_hash: targetHash,
-            content: text,
-            delivery_method: chosenDelivery,
-            client_msg_id: msgId,
-        }
-    }).then(function(resp) {
+    _invokeSend('send_lxmf_message', {
+        dest_hash: targetHash,
+        content: text,
+        title: title,
+        delivery_method: chosenDelivery,
+        client_msg_id: msgId,
+        renderer: renderer,
+        thread: sendOwner.thread || null,
+    }, sendOwner).then(function(resp) {
         _handleLxmfSendAccepted(resp, msgId, targetHash, sendOwner);
-    }).catch(function() {});
+        if (shareContext && RS.textShares) {
+            if (resp && resp.msg_id && !resp.cancelled) RS.textShares.accepted(shareContext);
+            else RS.textShares.failed(shareContext);
+        }
+    }).catch(function(error) {
+        if (shareContext && RS.textShares) RS.textShares.failed(shareContext);
+        _markUnreachedSendFailed(msgId, error, targetHash, sendOwner);
+    });
+    if (shareContext && RS.textShares) RS.textShares.dispatched(shareContext);
 
     var messageWasActive = _appendConversationMessage(targetHash, {
         id: msgId,
+        thread: sendOwner.thread,
         direction: 'outbound',
         content: text,
+        title: title,
+        renderer: renderer,
         timestamp: Date.now() / 1000,
         state: 'sending',
         delivery_method: _optimisticDeliveryMethod(chosenDelivery),
     });
     if (messageWasActive) renderConversation({ forceScrollBottom: true });
-    _updateConversationPreview(targetHash, text, Date.now() / 1000);
+    _updateConversationPreview(targetHash, composed.preview, Date.now() / 1000);
     loadConversations();
     _finishLxmfComposerSend(input, shouldRestoreComposerFocus, targetHash);
+}
+
+function _paperUriForMessage(msg) {
+    if (msg && msg.paper_uri) return Promise.resolve(msg.paper_uri);
+    if (!msg || !msg.id) return Promise.reject(new Error('Paper link unavailable'));
+    return RS.invoke('get_paper_uri', { messageId: msg.id }).then(function(resp) {
+        var uri = resp && resp.paper_uri;
+        if (!uri) throw new Error('Paper link unavailable');
+        msg.paper_uri = uri;
+        return uri;
+    });
+}
+
+// Reopens the stored link; regenerating would re-encrypt and defeat dedupe.
+function _openPaperMessageShare(msg) {
+    if (!(window.RS && RS.qr && typeof RS.qr.openPaperShare === 'function')) return;
+    var hash = _canonicalConversationHash(lxmfActiveContact);
+    RS.qr.openPaperShare({
+        recipientHash: hash,
+        recipientName: _conversationNameInfo(hash, null, false).name,
+        uri: msg.paper_uri || null,
+        loadUri: function() { return _paperUriForMessage(msg); },
+    });
+}
+
+var _paperSendInFlight = false;
+
+function sendLxmfPaperMessage() {
+    if (!lxmfActiveContact || _paperSendInFlight) return;
+    var input = document.getElementById('lxmf-input');
+    if (!input) return;
+    var sendOwner = _conversationOwnerSnapshot();
+    var targetHash = sendOwner.hash;
+    var text = input.value.trim();
+    if (!text) return;
+    if (lxmfPendingFile) {
+        showToast('Paper messages can\'t include attachments.', 'toast-warning', 4000);
+        return;
+    }
+    _paperSendInFlight = true;
+    RS.invoke('create_paper_message', { destHash: targetHash, content: text, title: '', thread: sendOwner.thread || null }).then(function(resp) {
+        if (!_conversationOwnerIdentityIsCurrent(sendOwner)) return;
+        var uri = resp && resp.paper_uri;
+        if (!uri) throw new Error('Paper link unavailable');
+        var message = Object.assign({
+            id: generateMsgId(),
+            direction: 'outbound',
+            content: text,
+            timestamp: Date.now() / 1000,
+        }, (resp && resp.message) || {});
+        message.state = 'paper';
+        message.delivery_method = 'paper';
+        message.paper_uri = message.paper_uri || uri;
+        message.thread = _canonicalConversationThread(message.thread || sendOwner.thread);
+        var target = _conversationMessagesFor(targetHash, message.thread);
+        var existing = target.messages.find(function(m) { return m.id === message.id; });
+        if (existing && !existing.paper_uri) existing.paper_uri = message.paper_uri;
+        var wasActive = existing ? target.active : _appendConversationMessage(targetHash, message);
+        if (wasActive) renderConversation({ forceScrollBottom: true });
+        _updateConversationPreview(targetHash, text, message.timestamp);
+        loadConversations();
+        if (_conversationOwnerIsCurrent(sendOwner) && input.value.trim() === text) {
+            if (_replyTarget) clearReplyTarget();
+            _finishLxmfComposerSend(input, false, targetHash);
+        }
+        if (RS.qr && typeof RS.qr.openPaperShare === 'function') {
+            RS.qr.openPaperShare({
+                recipientHash: targetHash,
+                recipientName: _conversationNameInfo(targetHash, null, false).name,
+                uri: message.paper_uri,
+            });
+        }
+    }).catch(function(err) {
+        var code = typeof paperErrorCode === 'function' ? paperErrorCode(err) : (err && err.code);
+        if (code === 'locked') return;
+        if (code === 'paper_too_long') {
+            var overage = typeof paperErrorDetail === 'function' ? paperErrorDetail(err, 'overage_chars') : null;
+            showToast(overage
+                ? 'Too long for a paper message. Remove about ' + Number(overage).toLocaleString('en-US') + ' characters.'
+                : 'Too long for a paper message.', 'toast-warning', 4000);
+        } else if (code === 'paper_unknown_identity') {
+            showToast('Can\'t create a paper message until ' + _conversationNameInfo(targetHash, null, false).name + ' announces.',
+                'toast-warning', 4000);
+        } else {
+            var message = err && err.message && !/\bpaper_[a-z_]+\b/.test(err.message) ? err.message : '';
+            showToast(message || 'Couldn\'t create the paper message', 'toast-error', 4000);
+        }
+    }).then(function() {
+        _paperSendInFlight = false;
+    });
 }
 
 function sendLxmfVoiceMemo(voiceDraft, targetHash, options) {
@@ -4170,28 +5314,32 @@ function sendLxmfVoiceMemo(voiceDraft, targetHash, options) {
         });
     }
     if (typeof options.onAdmissionStart === 'function') options.onAdmissionStart();
-    return RS.invoke('send_lxmf_voice_message', {
-        args: {
-            dest_hash: targetHash,
-            delivery_method: chosenDelivery,
-            client_msg_id: msgId,
-            staging_token: stageToken,
-        }
-    }).catch(function(error) {
+    return _invokeSend('send_lxmf_voice_message', {
+        dest_hash: targetHash,
+        delivery_method: chosenDelivery,
+        client_msg_id: msgId,
+        staging_token: stageToken,
+        thread: sendOwner.thread || null,
+    }, sendOwner).catch(function(error) {
+        // Only native confirmation of no admission and successful restoration
+        // allows reuse. A stale conversation still owns no retained recording.
+        if (error && error.code === 'voice_retryable' && _conversationOwnerIsCurrent(sendOwner) &&
+            (typeof options.isCurrent !== 'function' || options.isCurrent())) throw error;
         return _cancelStagedAttachmentToken(stageToken).then(function() { throw error; });
     }).then(function(resp) {
-        if (!_conversationOwnerIdentityIsCurrent(sendOwner)) return resp;
+        if (!_conversationOwnerIdentityIsCurrent(sendOwner) || (resp && resp.cancelled)) return resp;
         var acceptedId = (resp && resp.msg_id) || msgId;
         if (window.RS && RS.voiceMemos) RS.voiceMemos.registerDraft(acceptedId, voiceDraft);
         var isActive = _appendConversationMessage(targetHash, {
             id: acceptedId,
+            thread: sendOwner.thread,
             direction: 'outbound',
             content: 'Voice message',
             timestamp: Date.now() / 1000,
             state: resp && resp.cancelled ? 'cancelled' : 'sending',
             delivery_method: _optimisticDeliveryMethod(chosenDelivery),
             audio: {
-                mode: 0x10,
+                mode: voiceDraft.audio_mode == null ? 0x10 : voiceDraft.audio_mode,
                 supported: true,
                 stored_name: '',
                 size: voiceDraft.size || 0,
@@ -4273,44 +5421,94 @@ function _readBlobBase64(blob) {
     });
 }
 
-function _stageAttachmentBlob(blob, name, mime, isImage, destinationHash) {
+// An append the link dropped (a restarted Ratspeak Core, a paused window) is sent again at its offset once
+// the host is back; the host takes a repeated last chunk as written.
+function _appendStageChunk(args) {
+    var started = Date.now();
+    function attempt() {
+        return RS.invoke('append_attachment_stage', { args: args }).catch(function(error) {
+            var remaining = SEND_RETRY_WINDOW_MS - (Date.now() - started);
+            if (!error || error.code !== 'host_unavailable' || remaining <= 0) throw error;
+            return new Promise(function(resolve) { setTimeout(resolve, SEND_RETRY_PAUSE_MS); })
+                .then(function() { return _untilHostReady(remaining - SEND_RETRY_PAUSE_MS, error); })
+                .then(attempt);
+        });
+    }
+    return attempt();
+}
+
+// Keeps the link while staging, so a phone's paused window does not drop what the host holds in memory.
+function _holdHostLink() {
+    return RS.invoke('hold_host_link').then(function(hold) {
+        return function() { RS.invoke('release_host_link', { hold: hold }).catch(function() {}); };
+    }, function() { return function() {}; });
+}
+
+// A staging the host lost to a restart begins again once, from the first byte.
+function _stageAttachmentBlob(blob, name, mime, isImage, destinationHash, pending) {
+    var held = _holdHostLink();
+    function stage() { return _stageAttachmentBlobHeld(blob, name, mime, isImage, destinationHash, pending); }
+    return stage().catch(function(error) {
+        if (!_attachmentStagingExpired(error) || (pending && pending.cancelled)) throw error;
+        return stage();
+    }).then(function(token) {
+        held.then(function(release) { release(); });
+        return token;
+    }, function(error) {
+        held.then(function(release) { release(); });
+        throw error;
+    });
+}
+
+function _stageAttachmentBlobHeld(blob, name, mime, isImage, destinationHash, pending) {
     var stageToken = null;
+    function checkCancelled() {
+        if (pending && pending.cancelled) throw _attachmentCancelledError();
+    }
     destinationHash = _canonicalConversationHash(destinationHash || lxmfActiveContact);
-    return RS.invoke('begin_attachment_stage', {
-        args: {
-            file_name: name,
-            mime: mime || 'application/octet-stream',
-            declared_size: blob.size,
-            dest_hash: destinationHash || null,
-            is_image: !!isImage,
-        }
+    return Promise.resolve().then(function() {
+        checkCancelled();
+        return RS.invoke('begin_attachment_stage', {
+            args: {
+                file_name: name,
+                mime: mime || 'application/octet-stream',
+                declared_size: blob.size,
+                dest_hash: destinationHash || null,
+                is_image: !!isImage,
+            }
+        });
     }).then(function(start) {
         stageToken = start.token;
+        if (pending) pending.staging_token = stageToken;
         var chunkBytes = Math.min(Number(start.chunk_bytes) || (256 * 1024), 256 * 1024);
         var offset = 0;
         function appendNext() {
+            checkCancelled();
             if (offset >= blob.size) return Promise.resolve(stageToken);
             var chunk = blob.slice(offset, Math.min(offset + chunkBytes, blob.size));
             return _readBlobBase64(chunk).then(function(base64) {
-                return RS.invoke('append_attachment_stage', {
-                    args: {
-                        token: stageToken,
-                        offset: offset,
-                        data_base64: base64,
-                    }
+                checkCancelled();
+                return _appendStageChunk({
+                    token: stageToken,
+                    offset: offset,
+                    data_base64: base64,
                 });
             }).then(function(result) {
-                offset = Number(result && result.written);
-                if (!Number.isFinite(offset) || offset <= 0 || offset > blob.size) {
+                var written = Number(result && result.written);
+                if (!Number.isSafeInteger(written) || written <= offset || written !== offset + chunk.size) {
                     throw new Error('Attachment staging returned an invalid offset');
                 }
+                offset = written;
                 return appendNext();
             });
         }
         return appendNext();
     }).catch(function(error) {
         if (stageToken) {
-            RS.invoke('cancel_attachment_stage', { token: stageToken }).catch(function() {});
+            return RS.invoke('cancel_attachment_stage', { token: stageToken }).then(function() {
+                if (pending && pending.staging_token === stageToken) pending.staging_token = null;
+                throw error;
+            });
         }
         throw error;
     });
@@ -4334,12 +5532,10 @@ function _isCurrentPendingAttachment(pendingFile, token) {
         !pendingFile.cancelled;
 }
 
+// The host's preview (192 px at most): a data URL, so it stays valid as long as a row holds it.
 function _imagePreviewUrl(base64, mime) {
     if (!base64) return null;
-    var raw = atob(base64);
-    var bytes = new Uint8Array(raw.length);
-    for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    return URL.createObjectURL(new Blob([bytes], { type: mime || 'image/jpeg' }));
+    return 'data:' + (mime || 'image/jpeg') + ';base64,' + base64;
 }
 
 function _imageProfileHint(profile) {
@@ -4375,7 +5571,7 @@ function _chooseImageSize(file, inspection) {
     return rsChoice({
         title: 'Photo size',
         ariaLabel: 'Choose image attachment size',
-        sheetClass: 'image-size-sheet',
+        size: 'md',
         summary: {
             primary: _pendingAttachmentName(file),
             secondary: dimensions + ' · ' + prettySize(Number(inspection.source_bytes) || file.size),
@@ -4395,7 +5591,7 @@ function _chooseImageFileFallback(file, disposition) {
     return rsChoice({
         title: 'Send image as a file?',
         ariaLabel: 'Send image as an unchanged file',
-        sheetClass: 'image-size-sheet',
+        size: 'md',
         summary: {
             primary: _pendingAttachmentName(file),
             secondary: prettySize(file.size),
@@ -4423,14 +5619,14 @@ function _finishPendingImageAsFile(pendingFile, stageToken) {
     });
 }
 
-function _stageSelectedImage(file, pendingFile, selectionToken) {
+function _stageSelectedImage(file, pendingFile, selectionToken, nativeStage) {
     var stageToken = null;
-    return _stageAttachmentBlob(
+    return (nativeStage || _stageAttachmentBlob(
         file,
         _pendingAttachmentName(file),
         file.type || 'application/octet-stream',
         true
-    ).then(function(token) {
+    )).then(function(token) {
         stageToken = token;
         pendingFile.staging_token = token;
         if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) {
@@ -4442,28 +5638,34 @@ function _stageSelectedImage(file, pendingFile, selectionToken) {
         return RS.invoke('inspect_image_attachment_stage', { args: { token: token } });
     }).then(function(inspection) {
         if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
-        if (inspection.disposition !== 'still') {
-            pendingFile.status_text = 'Choose how to attach';
+        if (inspection.disposition === 'still' && !inspection.should_prompt) return { profile: 'actual', automatic: true };
+        // Both in-app photos and system shares can arrive from a focused text
+        // field. Release the IME before opening the non-editable size chooser.
+        return RS.composer.dismissForReplacement(document.activeElement).then(function() {
+            if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
+            if (inspection.disposition !== 'still') {
+                pendingFile.status_text = 'Choose how to attach';
+                renderPendingFile();
+                return _chooseImageFileFallback(file, inspection.disposition).then(function(choice) {
+                    if (choice !== 'file') throw _attachmentCancelledError();
+                    return { as_file: true };
+                });
+            }
+            pendingFile.status_text = 'Choose an image size';
             renderPendingFile();
-            return _chooseImageFileFallback(file, inspection.disposition).then(function(choice) {
-                if (choice !== 'file') throw _attachmentCancelledError();
-                return { as_file: true };
+            return _chooseImageSize(file, inspection).then(function(profile) {
+                if (!profile) throw _attachmentCancelledError();
+                return { profile: profile };
             });
-        }
-        if (!inspection.should_prompt) return { profile: 'actual' };
-        pendingFile.status_text = 'Choose an image size';
-        renderPendingFile();
-        return _chooseImageSize(file, inspection).then(function(profile) {
-            if (!profile) throw _attachmentCancelledError();
-            return { profile: profile };
         });
     }).then(function(choice) {
         if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
+        pendingFile.restage = _restageImage(pendingFile.native_restage || file, pendingFile, choice);
         if (choice.as_file) return _finishPendingImageAsFile(pendingFile, stageToken);
         pendingFile.status_text = 'Preparing ' + _imageProfileLabel(choice.profile).toLowerCase() + '…';
         renderPendingFile();
         return RS.invoke('prepare_image_attachment_stage', {
-            args: { token: stageToken, profile: choice.profile }
+            args: { token: stageToken, profile: choice.profile, automatic: !!choice.automatic }
         }).then(function(prepared) {
             if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) {
                 RS.invoke('cancel_attachment_stage', { token: stageToken }).catch(function() {});
@@ -4503,22 +5705,218 @@ function _stageSelectedImage(file, pendingFile, selectionToken) {
     });
 }
 
+// What a send stages again, once, when the host lost the first staging to a restart: the same source
+// (the picked file, or a share's sealed copy) prepared as the person chose, with no question asked again.
+function _restageImage(source, pendingFile, choice) {
+    var share = typeof source === 'function';
+    if (!share && !(source && typeof source.slice === 'function')) return null;
+    var destination = pendingFile.destination;
+    return function() {
+        var staged = share
+            ? Promise.resolve(source())
+            : _stageAttachmentBlob(source, _pendingAttachmentName(source), source.type || 'application/octet-stream', true, destination, null);
+        return staged.then(function(token) {
+            var done = choice.as_file
+                ? RS.invoke('mark_image_attachment_stage_as_file', { args: { token: token } })
+                : RS.invoke('prepare_image_attachment_stage', {
+                    args: { token: token, profile: choice.profile, automatic: !!choice.automatic }
+                });
+            return done.then(function() { return token; }, function(error) {
+                RS.invoke('cancel_attachment_stage', { token: token }).catch(function() {});
+                throw error;
+            });
+        });
+    };
+}
+
+function _restagePreparedHere(file, pendingFile, choice) {
+    var destination = pendingFile.destination;
+    var maxSize = lxmfLimits.max_attachment_bytes || 1000000;
+    return function() {
+        if (choice.as_file) {
+            return _stageAttachmentBlob(file, pendingFile.name, pendingFile.mime, false, destination, null);
+        }
+        return Promise.resolve(file.arrayBuffer()).then(function(buffer) {
+            return RS.invoke('inspect_image_locally', new Uint8Array(buffer));
+        }).then(function(reply) {
+            return RS.invoke('prepare_image_locally', { args: {
+                token: reply.token,
+                profile: choice.profile,
+                automatic: !!choice.automatic,
+                file_name: _pendingAttachmentName(file),
+                dest_hash: destination || null,
+                limit: maxSize
+            } });
+        }).then(function(prepared) { return prepared.token; });
+    };
+}
+
+// A send whose staging the host no longer has.
+function _attachmentStagingExpired(error) {
+    return !!error && (error.code === 'bad_request' || error.code === 'not_found') &&
+        /staging (is incomplete or )?expired/i.test(String(error.message || ''));
+}
+
+// Sends `token` with `send`; if the host lost the staging (a restart), stages the same source once more and
+// sends again, `send` keeping the first attempt's client_msg_id, so the host answers only one message.
+function _sendStagedOnce(token, restage, send, current) {
+    return send(token).catch(function(error) {
+        if (!restage || !_attachmentStagingExpired(error) || !current()) throw error;
+        return restage().then(send);
+    });
+}
+
+// Ratspeak Core's iPhone tunnel resizes no photo (`prepares_images` false), so this window prepares it in
+// its own process, metadata gone, and stages the result for the host to check at send. The 1 MB cap
+// applies to the resized photo, never to the one picked.
+function _imagesPreparedHere() {
+    return window.__RATSPEAK_IOS__ === true && lxmfLimits.prepares_images === false;
+}
+
+function _stageImagePreparedHere(file, pendingFile, selectionToken) {
+    var localToken = null;
+    var maxSize = lxmfLimits.max_attachment_bytes || 1000000;
+    function discard() {
+        if (localToken) RS.invoke('discard_image_locally', { token: localToken }).catch(function() {});
+        localToken = null;
+    }
+    pendingFile.status_text = 'Checking photo…';
+    renderPendingFile();
+    return Promise.resolve(file.arrayBuffer()).then(function(buffer) {
+        if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
+        return RS.invoke('inspect_image_locally', new Uint8Array(buffer));
+    }).then(function(reply) {
+        localToken = reply.token;
+        var inspection = reply.inspection;
+        if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
+        if (inspection.disposition === 'still' && !inspection.should_prompt) return { profile: 'actual', automatic: true };
+        return RS.composer.dismissForReplacement(document.activeElement).then(function() {
+            if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
+            if (inspection.disposition !== 'still') {
+                pendingFile.status_text = 'Choose how to attach';
+                renderPendingFile();
+                return _chooseImageFileFallback(file, inspection.disposition).then(function(choice) {
+                    if (choice !== 'file') throw _attachmentCancelledError();
+                    return { as_file: true };
+                });
+            }
+            pendingFile.status_text = 'Choose an image size';
+            renderPendingFile();
+            return _chooseImageSize(file, inspection).then(function(profile) {
+                if (!profile) throw _attachmentCancelledError();
+                return { profile: profile };
+            });
+        });
+    }).then(function(choice) {
+        if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) throw _attachmentCancelledError();
+        pendingFile.restage = _restagePreparedHere(file, pendingFile, choice);
+        if (choice.as_file) {
+            discard();
+            if (file.size > maxSize) {
+                var tooLarge = new Error('File is too large for this network (' + prettySize(file.size) + ' > ' + prettySize(maxSize) + '). Choose a smaller file.');
+                tooLarge.code = 'attachment_too_large';
+                throw tooLarge;
+            }
+            pendingFile.status_text = 'Staging file…';
+            renderPendingFile();
+            return _stageAttachmentBlob(file, pendingFile.name, pendingFile.mime, false,
+                pendingFile.destination, pendingFile).then(function(token) {
+                pendingFile.staging_token = token;
+                pendingFile.inline_image = false;
+                pendingFile.preparing = false;
+                pendingFile.status_text = '';
+                renderPendingFile();
+                return token;
+            });
+        }
+        pendingFile.status_text = 'Preparing ' + _imageProfileLabel(choice.profile).toLowerCase() + '…';
+        renderPendingFile();
+        var args = {
+            token: localToken,
+            profile: choice.profile,
+            automatic: !!choice.automatic,
+            file_name: pendingFile.name,
+            dest_hash: pendingFile.destination || null,
+            limit: maxSize
+        };
+        localToken = null;
+        return RS.invoke('prepare_image_locally', { args: args }).then(function(prepared) {
+            pendingFile.staging_token = prepared.token;
+            if (!_isCurrentPendingAttachment(pendingFile, selectionToken)) {
+                RS.invoke('cancel_attachment_stage', { token: prepared.token }).catch(function() {});
+                throw _attachmentCancelledError();
+            }
+            pendingFile.name = prepared.file_name;
+            pendingFile.mime = prepared.mime;
+            pendingFile.size = Number(prepared.size) || 0;
+            pendingFile.inline_image = true;
+            pendingFile.profile_label = _imageProfileLabel(prepared.profile);
+            pendingFile.preview_url = _imagePreviewUrl(prepared.preview_base64, prepared.preview_mime);
+            pendingFile.preparing = false;
+            pendingFile.status_text = '';
+            renderPendingFile();
+            return prepared.token;
+        });
+    }).catch(function(error) {
+        discard();
+        if (error && error.cancelled) {
+            if (selectionToken === _pendingAttachmentToken && lxmfPendingFile === pendingFile) clearPendingFile();
+            return null;
+        }
+        pendingFile.stage_error = error;
+        pendingFile.preparing = false;
+        if (selectionToken === _pendingAttachmentToken && lxmfPendingFile === pendingFile) {
+            showToast((error && error.message) || 'Could not prepare photo', 'toast-error', 4500);
+            clearPendingFile();
+        }
+        return null;
+    });
+}
+
+// System shares enter the exact same inspection/size-choice/preparation flow
+// as a photo picked in the app. Only metadata and an opaque staging token cross
+// IPC; source bytes never become a WebView File/base64/decoded image.
+function attachSharedImage(image, nativeStage) {
+    var ready = clearPendingFile();
+    var token = ++_pendingAttachmentToken;
+    var file = {name: image.name, size: image.size, type: image.mime};
+    var pending = {name: image.name, size: image.size, mime: image.mime,
+        inline_image: false, preparing: true, status_text: 'Staging photo…',
+        preview_url: null, destination: lxmfActiveContact};
+    lxmfPendingFile = pending;
+    renderPendingFile();
+    // A share's sealed copy stages again as often as it is asked.
+    if (typeof nativeStage === 'function') pending.native_restage = nativeStage;
+    pending.source_stage_promise = Promise.resolve(ready).then(function() {
+        if (pending.cancelled) throw _attachmentCancelledError();
+        return typeof nativeStage === 'function' ? nativeStage() : nativeStage;
+    });
+    pending.stage_promise = _stageSelectedImage(file, pending, token, pending.source_stage_promise);
+    return pending;
+}
+
 function handleFileSelected(inputEl) {
     var file = inputEl.files[0];
     if (!file) return;
+    if (RS.rsnode && RS.rsnode.interceptFile(file, lxmfActiveContact)) {
+        inputEl.value = '';
+        return;
+    }
 
     var maxSize = lxmfLimits.max_attachment_bytes || 128000000;
-    if (file.size > maxSize) {
+    var imageCandidate = _looksLikeImageAttachment(file);
+    var prepareHere = imageCandidate && _imagesPreparedHere();
+    if (file.size > maxSize && !prepareHere) {
         showToast('File is too large for this network (' + prettySize(file.size) + ' > ' + prettySize(maxSize) + '). Choose a smaller file.', 'toast-warning', 5000);
         inputEl.value = '';
         clearPendingFile();
         return;
     }
-    var imageCandidate = _looksLikeImageAttachment(file);
     if (!imageCandidate && file.size > (lxmfLimits.efficient_resource_bytes || 1048575)) {
         showToast('Large attachment — transfer may take a while on slow links', 'toast-info', 3500);
     }
 
+    var ready = clearPendingFile();
     var token = ++_pendingAttachmentToken;
     var pendingFile = {
         name: _pendingAttachmentName(file),
@@ -4533,18 +5931,29 @@ function handleFileSelected(inputEl) {
     lxmfPendingFile = pendingFile;
     renderPendingFile();
 
+    if (prepareHere) {
+        pendingFile.source_stage_promise = Promise.resolve(ready).then(function() {
+            if (pendingFile.cancelled) throw _attachmentCancelledError();
+            return _stageImagePreparedHere(file, pendingFile, token);
+        });
+        pendingFile.stage_promise = pendingFile.source_stage_promise.catch(function() { return null; });
+        inputEl.value = '';
+        return;
+    }
+    pendingFile.source_stage_promise = Promise.resolve(ready).then(function() {
+        if (pendingFile.cancelled) throw _attachmentCancelledError();
+        return _stageAttachmentBlob(file, pendingFile.name, pendingFile.mime,
+            imageCandidate, pendingFile.destination, pendingFile);
+    });
     if (imageCandidate) {
-        pendingFile.stage_promise = _stageSelectedImage(file, pendingFile, token);
+        pendingFile.stage_promise = _stageSelectedImage(file, pendingFile, token, pendingFile.source_stage_promise);
     } else {
-        pendingFile.stage_promise = _stageAttachmentBlob(
-            file,
-            pendingFile.name,
-            pendingFile.mime,
-            false
-        ).then(function(stageToken) {
+        pendingFile.restage = function() {
+            return _stageAttachmentBlob(file, pendingFile.name, pendingFile.mime, false, pendingFile.destination, null);
+        };
+        pendingFile.stage_promise = pendingFile.source_stage_promise.then(function(stageToken) {
             if (pendingFile.cancelled) {
-                RS.invoke('cancel_attachment_stage', { token: stageToken }).catch(function() {});
-                return null;
+                return RS.invoke('cancel_attachment_stage', { token: stageToken }).then(function() { return null; });
             }
             pendingFile.staging_token = stageToken;
             return stageToken;
@@ -4559,38 +5968,37 @@ function handleFileSelected(inputEl) {
     inputEl.value = '';
 }
 
+// The pending attachment sits inside the composer pill, above the text.
 function renderPendingFile() {
     var container = document.getElementById('lxmf-pending-file');
     if (!container) return;
 
     if (!lxmfPendingFile) {
         container.innerHTML = '';
-        container.style.display = 'none';
+        container.hidden = true;
+        if (RS.composer.syncExtras) RS.composer.syncExtras(container);
         if (window.RS && RS.voiceMemos) RS.voiceMemos.syncComposer();
         return;
     }
 
-    container.style.display = 'flex';
     var isImage = lxmfPendingFile.inline_image === true;
-    container.classList.toggle('pending-file-has-image', isImage);
-    var previewHtml = isImage
-        ? '<span class="pending-file-thumbnail"><img src="' + escapeHtml(lxmfPendingFile.preview_url || '') + '" alt=""></span>'
-        : '<span class="pending-file-thumbnail pending-file-thumbnail-file">' +
-            (lxmfPendingFile.preparing
-                ? '<span class="loading-spinner" aria-hidden="true"></span>'
-                : '<span class="file-icon">\ud83d\udcce</span>') +
-          '</span>';
-    var sizeLine = lxmfPendingFile.status_text
-        ? escapeHtml(lxmfPendingFile.status_text)
-        : ((lxmfPendingFile.profile_label ? escapeHtml(lxmfPendingFile.profile_label) + ' · ' : '') + prettySize(lxmfPendingFile.size));
-    container.innerHTML =
-        previewHtml +
-        '<span class="pending-file-copy">' +
-            '<span class="file-name">' + escapeHtml(lxmfPendingFile.name) + '</span>' +
-            '<span class="file-size">' + sizeLine + '</span>' +
-        '</span>' +
-        '<button class="pending-file-clear" aria-label="Remove attachment">&times;</button>';
-    container.querySelector('.pending-file-clear').addEventListener('click', clearPendingFile);
+    var meta = lxmfPendingFile.status_text
+        ? lxmfPendingFile.status_text
+        : ((lxmfPendingFile.profile_label ? lxmfPendingFile.profile_label + ' · ' : '') + prettySize(lxmfPendingFile.size));
+    container.innerHTML = RS.composer.preview({
+        thumb: isImage ? lxmfPendingFile.preview_url || '' : '',
+        tile: isImage ? '' : 'file',
+        text: lxmfPendingFile.name,
+        meta: meta,
+        closeLabel: 'Remove attachment'
+    });
+    if (lxmfPendingFile.preparing && !isImage) {
+        var tile = container.querySelector('.ui-tile');
+        if (tile) tile.innerHTML = '<span class="ui-spin" aria-hidden="true"></span>';
+    }
+    container.hidden = false;
+    container.querySelector('[data-cmp-close]').addEventListener('click', clearPendingFile);
+    RS.composer.syncExtras(container);
     if (window.RS && RS.voiceMemos) RS.voiceMemos.syncComposer();
 }
 
@@ -4600,26 +6008,36 @@ function clearPendingFile() {
     lxmfPendingFile = null;
     if (pending) {
         pending.cancelled = !pending.detached_for_send;
-        if (pending.staging_token && !pending.detached_for_send) {
-            RS.invoke('cancel_attachment_stage', { token: pending.staging_token }).catch(function() {});
-        }
-        if (pending.preview_url) {
-            try { URL.revokeObjectURL(pending.preview_url); } catch (_) {}
+        if (!pending.detached_for_send) {
+            // Await source staging, not a photo chooser that may still be open.
+            // Cancelled Blob uploads stop at the next bounded read/append; a
+            // late native token is retired before the next selection starts.
+            var cleanup = Promise.resolve(pending.source_stage_promise).catch(function() {
+                return null;
+            }).then(function(token) {
+                token = pending.staging_token || token;
+                if (token) return RS.invoke('cancel_attachment_stage', { token: token });
+            });
+            _attachmentRetirement = Promise.all([_attachmentRetirement, cleanup]).then(function() {});
+            // Event handlers may ignore the return value. The next selection
+            // still observes cleanup failure and must not race a live lease.
+            _attachmentRetirement.catch(function() {});
         }
     }
     var container = document.getElementById('lxmf-pending-file');
     if (container) {
         container.innerHTML = '';
-        container.style.display = 'none';
-        container.classList.remove('pending-file-has-image');
+        container.hidden = true;
+        RS.composer.syncExtras(container);
     }
     if (window.RS && RS.voiceMemos) RS.voiceMemos.syncComposer();
+    return _attachmentRetirement;
 }
 
 function setReplyTarget(msgData) {
-    var replyContent = (msgData.content || '').substring(0, 100);
-    if (msgData.audio) {
-        replyContent = Number(msgData.audio.mode) === 0x10 ? 'Voice message' : 'Unsupported audio';
+    var replyContent = _messagePlainContent(msgData, !!msgData.audio).substring(0, 100);
+    if (msgData.audio && !replyContent.trim()) {
+        replyContent = (Number(msgData.audio.mode) === 0x10 || Number(msgData.audio.mode) === 0x03) ? 'Voice message' : 'Unsupported audio';
     }
     _replyTarget = {
         id: msgData.id,
@@ -4629,9 +6047,13 @@ function setReplyTarget(msgData) {
     };
     var bar = document.getElementById('lxmf-reply-preview');
     if (bar) {
-        bar.querySelector('.reply-preview-sender').textContent = _replyTarget.senderName;
+        var replyName = String(_replyTarget.senderName || '');
+        if (msgData.direction === 'inbound' && !_conversationNameInfo(msgData.source, null, false).isHash) replyName = replyName.trim().split(/\s+/)[0];
+        bar.querySelector('.reply-preview-sender').textContent = msgData.direction === 'inbound'
+            ? 'Replying to ' + replyName : 'Replying to yourself';
         bar.querySelector('.reply-preview-text').textContent = _replyTarget.content;
-        bar.style.display = 'flex';
+        bar.hidden = false;
+        RS.composer.syncExtras(bar);
     }
     var input = document.getElementById('lxmf-input');
     if (input) _focusLxmfComposerInput(input);
@@ -4640,7 +6062,10 @@ function setReplyTarget(msgData) {
 function clearReplyTarget() {
     _replyTarget = null;
     var bar = document.getElementById('lxmf-reply-preview');
-    if (bar) bar.style.display = 'none';
+    if (bar) {
+        bar.hidden = true;
+        RS.composer.syncExtras(bar);
+    }
 }
 
 function _lookupAnnounceName(hash) {
@@ -4665,13 +6090,16 @@ function _messageSourceName(msg) {
 }
 
 var _activeContextMenu = null;
+// A phone's Retry… list, open at its message: { handle, msgId, ownerHash }.
+var _retryMethodMenu = null;
 var _pendingMessageHoldActivation = null;
 var _messageHoldActivationSequence = 0;
 var _messagePointerContextSelection = null;
 
 function _messageHoldActivationSurface(target, bubble) {
     if (!target || !target.closest || !bubble || !bubble.contains(target)) return null;
-    return target.closest('.lxmf-clickable-img, .rs-message-link, .rs-file-download, .msg-reply-quote');
+    return target.closest('.msg-img, .rs-message-link, .msg-file-save, .msg-quote, ' +
+        '.md-spoiler:not(.is-revealed), .md-code-copy, .msg-mark--paper');
 }
 
 function _clearPendingMessageHoldActivation(expectedSequence) {
@@ -4739,7 +6167,7 @@ function _consumePendingMessageHoldContext(target, bubble, now) {
 function _consumePendingMessageHoldActivation(event, surface, now) {
     var pending = _pendingMessageHoldActivation;
     var timestamp = typeof now === 'number' ? now : Date.now();
-    var bubble = surface && surface.closest ? surface.closest('.lxmf-msg') : null;
+    var bubble = surface && surface.closest ? surface.closest('.msg-bubble') : null;
     if (!pending || !pending.released || pending.activationConsumed || !surface ||
             pending.surface !== surface || bubble !== pending.bubble) {
         return false;
@@ -4756,7 +6184,7 @@ function _consumePendingMessageHoldActivation(event, surface, now) {
 
 function _findRenderedMessageBubble(container, msgId) {
     if (!container || !msgId) return null;
-    return Array.from(container.querySelectorAll('.lxmf-msg[data-msg-id]')).find(function(candidate) {
+    return Array.from(container.querySelectorAll('.msg-bubble[data-msg-id]')).find(function(candidate) {
         return candidate.getAttribute('data-msg-id') === msgId;
     }) || null;
 }
@@ -4821,20 +6249,32 @@ function _focusMessageControl(control) {
 
 function _dismissContextMenu(opts) {
     opts = opts || {};
+    if (_retryMethodMenu) {
+        var retry = _retryMethodMenu;
+        _retryMethodMenu = null;
+        retry.handle.close(null);
+        if (opts.flushDeferredRender !== false) _flushDeferredConversationRender();
+        return true;
+    }
     if (!_activeContextMenu) return false;
-    var trigger = _activeContextMenu.trigger;
-    var msgId = _activeContextMenu.msgId;
-    var restoreFocusExpected = _activeContextMenu.restoreFocusExpected;
-    if (_activeContextMenu.menu && _activeContextMenu.menu.parentNode) {
-        _activeContextMenu.menu.parentNode.removeChild(_activeContextMenu.menu);
+    var state = _activeContextMenu;
+    var trigger = state.trigger;
+    var msgId = state.msgId;
+    var restoreFocusExpected = state.restoreFocusExpected;
+    if (state.menu && state.menu.parentNode) {
+        state.menu.parentNode.removeChild(state.menu);
     }
-    if (_activeContextMenu.row) {
-        _activeContextMenu.row.classList.remove('msg-action-selected');
+    if (state.reposition) {
+        window.removeEventListener('resize', state.reposition);
+        if (state.container) state.container.removeEventListener('scroll', state.reposition);
+        if (window.visualViewport) {
+            window.visualViewport.removeEventListener('resize', state.reposition);
+            window.visualViewport.removeEventListener('scroll', state.reposition);
+        }
     }
-    if (_activeContextMenu.container) {
-        _activeContextMenu.container.classList.remove('msg-action-mode');
-    }
-    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    if (state.row) state.row.classList.remove('is-pressed');
+    if (state.container) state.container.classList.remove('is-acting');
+    if (trigger && trigger.hasAttribute('aria-expanded')) trigger.setAttribute('aria-expanded', 'false');
     _activeContextMenu = null;
     var flushedRender = opts.flushDeferredRender !== false && _flushDeferredConversationRender();
     if (opts.restoreFocus !== false && restoreFocusExpected) {
@@ -4842,17 +6282,254 @@ function _dismissContextMenu(opts) {
         if (flushedRender && trigger && msgId) {
             var container = document.getElementById('lxmf-messages');
             var bubble = _findRenderedMessageBubble(container, msgId);
-            focusTarget = bubble && bubble.querySelector('.msg-actions-trigger');
+            focusTarget = bubble;
+            if (bubble && trigger.classList && trigger.classList.contains('msg-mark')) {
+                focusTarget = bubble.querySelector('.msg-mark') || bubble;
+            }
         }
         _focusMessageControl(focusTarget);
     }
     return true;
 }
 
+// Bulk selection. The tray's Select row selects a message; while anything is
+// selected, taps on messages toggle them, a tap on empty transcript space or
+// Cancel ends it, and the bar under the header offers "Delete (N)".
+var _msgSelection = null;
+
+function _conversationMessageById(id) {
+    for (var i = 0; i < lxmfConversation.length; i++) {
+        if (lxmfConversation[i].id === id) return lxmfConversation[i];
+    }
+    return null;
+}
+
+function _messageSelectable(msg) {
+    // A message still sending or waiting would be delivered anyway; stop it first.
+    return !!(msg && msg.id) && !_messageCanCancelSend(msg) && msg.state !== 'waiting';
+}
+
+function _messageSelectionActive() {
+    return !!(_msgSelection && _msgSelection.ids.length &&
+        _msgSelection.ownerHash === _canonicalConversationHash(lxmfActiveContact));
+}
+
+function _selectMessage(msg) {
+    if (!_messageSelectable(msg)) return;
+    var owner = _canonicalConversationHash(lxmfActiveContact);
+    if (!_msgSelection || _msgSelection.ownerHash !== owner) {
+        _msgSelection = { ownerHash: owner, ids: [] };
+    }
+    if (_msgSelection.ids.indexOf(msg.id) === -1) _msgSelection.ids.push(msg.id);
+    _applyMessageSelection();
+}
+
+function _toggleMessageSelection(msg) {
+    if (!_messageSelectionActive() || !_messageSelectable(msg)) return;
+    var index = _msgSelection.ids.indexOf(msg.id);
+    if (index === -1) _msgSelection.ids.push(msg.id);
+    else _msgSelection.ids.splice(index, 1);
+    if (!_msgSelection.ids.length) _msgSelection = null;
+    _applyMessageSelection();
+    if (typeof haptic === 'function') haptic('selection');
+}
+
+function _clearMessageSelection() {
+    if (!_msgSelection) return false;
+    var wasActive = _messageSelectionActive();
+    _msgSelection = null;
+    _applyMessageSelection();
+    return wasActive;
+}
+
+function _messageSelectLabel(msg) {
+    var when = msg.timestamp ? new Date(msg.timestamp * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+    var text = String(_messagePlainContent(msg, !!msg.audio) || '').trim().slice(0, 60) ||
+        (msg.image ? 'Photo' : msg.audio ? 'Voice message' : 'File');
+    return (msg.direction === 'outbound' ? 'You' : 'Them') + (when ? ', ' + when : '') + ': ' + text;
+}
+
+var _msgSelectAnnounceTimer = null;
+
+function _applyMessageSelection() {
+    var active = _messageSelectionActive();
+    if (active) {
+        _msgSelection.ids = _msgSelection.ids.filter(function(id) { return !!_conversationMessageById(id); });
+        if (!_msgSelection.ids.length) {
+            _msgSelection = null;
+            active = false;
+        }
+    }
+    var ids = active ? _msgSelection.ids : [];
+    var container = document.getElementById('lxmf-messages');
+    if (container) {
+        container.classList.toggle('is-selecting', active);
+        container.querySelectorAll('.msg-row').forEach(function(row) {
+            var bubble = row.querySelector('.msg-bubble[data-msg-id]');
+            var check = row.querySelector('.msg-check');
+            var msg = bubble ? _conversationMessageById(bubble.getAttribute('data-msg-id')) : null;
+            // In-flight sends get no box at all: they cannot be selected.
+            if (!active || !msg || !_messageSelectable(msg)) {
+                if (check) check.remove();
+                row.classList.remove('is-selected');
+                row.removeAttribute('aria-selected');
+                return;
+            }
+            var selected = ids.indexOf(msg.id) !== -1;
+            if (!check) {
+                row.insertAdjacentHTML('afterbegin', '<label class="ui-check-row msg-check"><input type="checkbox">' +
+                    '<span class="ui-check">' + RS.kit.icon('check') + '</span></label>');
+                check = row.firstChild;
+                check.querySelector('input').setAttribute('aria-label', _messageSelectLabel(msg));
+            }
+            check.querySelector('input').checked = selected;
+            row.classList.toggle('is-selected', selected);
+            if (selected) row.setAttribute('aria-selected', 'true');
+            else row.removeAttribute('aria-selected');
+        });
+    }
+    _applyMessageSelectBar(active, ids.length, container);
+}
+
+// While selecting, the header becomes Cancel, "2 selected", and Delete; the composer steps away.
+function _applyMessageSelectBar(active, count, container) {
+    var bar = document.getElementById('lxmf-select-bar');
+    if (!bar) return;
+    var wasShown = !bar.hidden;
+    if (active !== wasShown) {
+        bar.hidden = !active;
+        var header = document.getElementById('lxmf-chat-header');
+        if (header) header.hidden = active;
+        var threads = document.getElementById('lxmf-chat-top');
+        if (threads) threads.classList.toggle('is-selecting', active);
+        var composer = document.getElementById('lxmf-composer');
+        if (composer) composer.classList.toggle('is-selecting', active);
+        if (active) {
+            var input = document.getElementById('lxmf-input');
+            if (input && document.activeElement === input) input.blur();
+        } else if (bar.contains(document.activeElement)) {
+            var composerInput = document.getElementById('lxmf-input');
+            if (composerInput && !isCompactLayout()) _focusMessageControl(composerInput);
+        }
+    }
+    var deleteBtn = document.getElementById('lxmf-select-delete-btn');
+    if (deleteBtn) {
+        deleteBtn.setAttribute('aria-label', 'Delete ' + count + (count === 1 ? ' selected message' : ' selected messages'));
+    }
+    var status = document.getElementById('lxmf-select-status');
+    if (status && (active || wasShown)) {
+        status.textContent = active ? count + ' selected' : '';
+    }
+}
+
+// Clicks that leave the conversation end selection: the conversation list or app navigation.
+// Cancel, Esc, and Back do too.
+var MSG_SELECTION_EXIT_SURFACES = '.lxmf-sidebar, #sidebar, #bottom-bar';
+
+function _handleMessageSelectionClick(e) {
+    if (!_messageSelectionActive()) return;
+    var target = e.target;
+    var container = document.getElementById('lxmf-messages');
+    if (!container || !target || !container.contains(target)) {
+        if (!_msgSelection.pending && target && target.closest &&
+                target.closest(MSG_SELECTION_EXIT_SURFACES)) {
+            _clearMessageSelection();
+        }
+        return;
+    }
+    // Anywhere on a message's row toggles it, including its box and the space beside
+    // the bubble; the gaps between messages do nothing.
+    var row = target.closest ? target.closest('.msg-row') : null;
+    if (!row) return;
+    // The click synthesized by the hold that selected this message is not a toggle.
+    if (_consumePendingMessageHoldActivation(e, e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var bubble = row.querySelector('.msg-bubble[data-msg-id]');
+    var msg = bubble ? _conversationMessageById(bubble.getAttribute('data-msg-id')) : null;
+    _dismissContextMenu({ restoreFocus: false });
+    if (msg) _toggleMessageSelection(msg);
+}
+
+function _removeConversationMessages(hash, ids) {
+    var owner = _canonicalConversationHash(hash);
+    var key = _conversationKey(owner, _resolveConversationThread(owner));
+    var drop = function(list) {
+        return (list || []).filter(function(m) { return ids.indexOf(m.id) === -1; });
+    };
+    var cached = cacheGet(key);
+    if (cached) cacheSet(key, drop(cached));
+    ids.forEach(function(id) { delete _msgReactions[id]; });
+    if (key === _activeConversationKey()) {
+        lxmfConversation = drop(lxmfConversation);
+        if (_msgSelection) {
+            _msgSelection.ids = _msgSelection.ids.filter(function(id) { return ids.indexOf(id) === -1; });
+        }
+        renderConversation();
+    }
+}
+
+function _deleteSelectedMessages() {
+    if (!_messageSelectionActive() || _msgSelection.pending) return;
+    var selection = _msgSelection;
+    var ids = selection.ids.slice();
+    var count = ids.length;
+    var hash = lxmfActiveContact;
+    var nameInfo = _conversationNameInfo(hash, null, false);
+    var who = nameInfo && !nameInfo.isHash && nameInfo.name ? nameInfo.name : 'The other person';
+    var hasMedia = ids.some(function(id) {
+        var m = _conversationMessageById(id);
+        return !!(m && (m.image || m.audio || (Array.isArray(m.attachments) && m.attachments.length)));
+    });
+    var message = (count === 1 ? 'It will' : 'They will') + ' be removed from this device only. ' +
+        who + ' still has their copy. This can’t be undone.' +
+        (hasMedia ? '\n\nPhotos and files in ' + (count === 1 ? 'this message' : 'these messages') +
+            ' will be deleted from this device too.' : '');
+    selection.pending = true;
+    if (typeof haptic === 'function') haptic('warning');
+    rsConfirm({
+        title: count === 1 ? 'Delete message?' : 'Delete ' + count + ' messages?',
+        message: message,
+        confirmText: count > 1 ? 'Delete ' + count : 'Delete',
+        cancelText: 'Cancel',
+        danger: true,
+    }).then(function(confirmed) {
+        if (!confirmed || _msgSelection !== selection) {
+            selection.pending = false;
+            return;
+        }
+        return RS.invoke('delete_messages', { hash: hash, ids: ids }).then(function() {
+            if (_msgSelection === selection) _msgSelection = null;
+            _removeConversationMessages(hash, ids);
+            _applyMessageSelection();
+            if (typeof showToast === 'function') {
+                showToast(count + (count === 1 ? ' message deleted.' : ' messages deleted.'), 'toast-success', 2000);
+            }
+            if (typeof haptic === 'function') haptic('success');
+        }).catch(function(err) {
+            if (err && err.code === 'files_not_removed') {
+                // The rows are gone; only some files are left for the cleanup sweep.
+                if (_msgSelection === selection) _msgSelection = null;
+                _removeConversationMessages(hash, ids);
+                _applyMessageSelection();
+                if (typeof showToast === 'function') {
+                    showToast('Messages deleted. Some files could not be removed.', 'toast-warning', 3500);
+                }
+                return;
+            }
+            selection.pending = false;
+            if (typeof showToast === 'function') {
+                showToast('Could not delete messages: ' + ((err && err.message) || 'unknown error'), 'toast-error', 3500);
+            }
+            if (typeof haptic === 'function') haptic('warning');
+        });
+    });
+}
+
 function _messageActionOwnsText(bubble, target) {
     if (!_activeContextMenu || !bubble || _activeContextMenu.bubble !== bubble) return false;
     if (_activeContextMenu.ownerHash !== _canonicalConversationHash(lxmfActiveContact)) return false;
-    var content = target && target.closest ? target.closest('.lxmf-msg-content') : null;
+    var content = target && target.closest ? target.closest('.msg-text') : null;
     return !!(content && bubble.contains(content));
 }
 
@@ -4868,22 +6545,6 @@ function _clearNativeMessageSelection() {
     if (!window.getSelection) return;
     var selection = window.getSelection();
     if (selection && typeof selection.removeAllRanges === 'function') selection.removeAllRanges();
-}
-
-function _messageActionIcon(name) {
-    if (name === 'reply') {
-        return '<svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>';
-    }
-    if (name === 'copy') {
-        return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-    }
-    if (name === 'save') {
-        return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
-    }
-    if (name === 'more') {
-        return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-    }
-    return '';
 }
 
 function _messageSelectionIntersectsBubble(bubble) {
@@ -4903,18 +6564,184 @@ function _messageTouchStartsDirectControl(touch, bubble) {
     var target = touch && touch.target;
     if (!target || !target.closest || !bubble || !bubble.contains(target)) return false;
     return !!target.closest(
-        '.msg-actions-trigger, .lxmf-send-cancel, .msg-send-cancel-inline, .msg-retry-btn, ' +
-        '.voice-memo-player-play, .voice-memo-player-waveform, .voice-memo-player-download'
+        '.msg-cancel, .msg-mark, .msg-react, ' +
+        '.voice-memo-player-play, .voice-memo-player-waveform, .voice-memo-player-download, .md-code-copy'
     );
 }
 
-function _messageLinkUsesNativeContext(target) {
-    var isMessageLink = target && target.closest && target.closest('.rs-message-link');
-    return !!isMessageLink && document.documentElement.dataset.inputModality !== 'touch';
+// The desktop link menu offers "Open Link", which would skip the leaving-app
+// warning; pointer right-clicks open the message actions (with Copy Link).
+function _messageLinkUrlAt(target) {
+    var link = target && target.closest ? target.closest('.rs-message-link[data-url]') : null;
+    return link ? link.getAttribute('data-url') : null;
+}
+
+function _openExternalMessageLink(url) {
+    if (!(window.RS && typeof RS.openExternalUrl === 'function')) return;
+    RS.openExternalUrl(url).catch(function(err) {
+        showToast('Could not open link: ' + ((err && err.message) || 'error'), 'toast-error', 3500);
+    });
+}
+
+// Hosts the user chose not to be asked about again (device-wide setting).
+RS.linkTrust = (function() {
+    var hosts = [];
+    var loading = null;
+    function apply(resp) {
+        hosts = resp && Array.isArray(resp.hosts) ? resp.hosts.slice() : hosts;
+        if (typeof updateTrustedLinksButton === 'function') updateTrustedLinksButton(hosts.slice());
+        return hosts.slice();
+    }
+    return {
+        load: function() {
+            if (!loading) {
+                loading = RS.invoke('api_trusted_link_hosts').then(apply).catch(function() {
+                    loading = null;
+                    return hosts.slice();
+                });
+            }
+            return loading;
+        },
+        list: function() { return hosts.slice(); },
+        has: function(host) { return hosts.indexOf(host) >= 0; },
+        add: function(host) { return RS.invoke('trust_link_host', { host: host }).then(apply); },
+        remove: function(host) { return RS.invoke('untrust_link_host', { host: host }).then(apply); },
+        clear: function() { return RS.invoke('clear_trusted_link_hosts').then(apply); },
+    };
+})();
+
+function _confirmExternalLink(url, link) {
+    // Paper links open in Ratspeak, so the leaving-app warning doesn't apply.
+    if (/^lxm:\/\//i.test(String(url || ''))) {
+        if (typeof openPaperDecoder === 'function') openPaperDecoder({ uri: url, autoReview: true });
+        return;
+    }
+    var masked = link && link.hasAttribute('data-masked');
+    var linkText = masked ? link.textContent : null;
+    var target = rsLinkTarget(url, linkText);
+    if (!target) return;
+    RS.linkTrust.load().then(function() {
+        if (!target.warnings.length && RS.linkTrust.has(target.trustKey)) {
+            _openExternalMessageLink(target.href);
+            return;
+        }
+        rsLinkConfirm(url, { linkText: linkText }).then(function(result) {
+            if (!result.confirmed) return;
+            if (result.trust) {
+                RS.linkTrust.add(result.host).catch(function() {
+                    showToast('Could not save website', 'toast-error', 2500);
+                });
+            }
+            _openExternalMessageLink(target.href);
+        });
+    });
+}
+
+// Only code blocks that actually overflow become keyboard-scrollable stops.
+function _syncCodeBlockFocus(pre) {
+    if (pre.scrollWidth > pre.clientWidth) {
+        var lang = pre.getAttribute('data-lang');
+        pre.setAttribute('tabindex', '0');
+        pre.setAttribute('aria-label', lang ? 'Code, ' + lang : 'Code');
+    } else {
+        pre.removeAttribute('tabindex');
+        pre.removeAttribute('aria-label');
+    }
+}
+
+var _codeBlockObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(function(entries) {
+        entries.forEach(function(entry) { _syncCodeBlockFocus(entry.target); });
+    })
+    : null;
+
+function _bindMessageCodeBlocks(container) {
+    if (_codeBlockObserver) _codeBlockObserver.disconnect();
+    container.querySelectorAll('.md-codeblock').forEach(function(block) {
+        var pre = block.querySelector('.md-pre');
+        if (pre) {
+            _syncCodeBlockFocus(pre);
+            if (_codeBlockObserver) _codeBlockObserver.observe(pre);
+        }
+        var copy = block.querySelector('.md-code-copy');
+        if (!copy) return;
+        copy.addEventListener('click', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (_consumePendingMessageHoldActivation(e, copy) || _messageSelectionActive()) return;
+            if (copy.closest('.md-spoiler:not(.is-revealed)')) return;
+            var code = pre ? pre.textContent : '';
+            Promise.resolve(RS.copyText(code)).then(function() {
+                showToast('Code copied', 'toast-success', 1800);
+                if (typeof haptic === 'function') haptic('light');
+                copy.classList.add('is-copied');
+                clearTimeout(copy._copiedTimer);
+                copy._copiedTimer = setTimeout(function() { copy.classList.remove('is-copied'); }, 1200);
+            }).catch(function() {
+                showToast('Could not copy', 'toast-error', 1800);
+            });
+        });
+    });
+}
+
+// Revealed spoilers stay revealed across re-renders until the chat changes.
+var _revealedSpoilers = { hash: null, keys: {} };
+
+function _spoilerKey(spoiler) {
+    var bubble = spoiler.closest('.msg-bubble[data-msg-id]');
+    if (!bubble) return null;
+    var all = bubble.querySelectorAll('.md-spoiler');
+    return bubble.getAttribute('data-msg-id') + ':' + Array.prototype.indexOf.call(all, spoiler);
+}
+
+function _revealMessageSpoiler(spoiler, restoring) {
+    var hadFocus = !restoring && document.activeElement === spoiler;
+    spoiler.classList.add('is-revealed');
+    spoiler.removeAttribute('role');
+    spoiler.removeAttribute('aria-label');
+    spoiler.removeAttribute('aria-expanded');
+    var content = spoiler.querySelector('.md-spoiler-content');
+    if (content) {
+        content.removeAttribute('aria-hidden');
+        content.removeAttribute('inert');
+    }
+    if (hadFocus) {
+        spoiler.setAttribute('tabindex', '-1');
+        spoiler.focus({ preventScroll: true });
+    } else {
+        spoiler.removeAttribute('tabindex');
+    }
+    if (restoring) return;
+    var key = _spoilerKey(spoiler);
+    if (key) _revealedSpoilers.keys[key] = true;
+}
+
+function _bindMessageSpoilers(container) {
+    var hash = _canonicalConversationHash(lxmfActiveContact);
+    if (_revealedSpoilers.hash !== hash) _revealedSpoilers = { hash: hash, keys: {} };
+    container.querySelectorAll('.md-spoiler').forEach(function(spoiler) {
+        if (_revealedSpoilers.keys[_spoilerKey(spoiler)]) {
+            _revealMessageSpoiler(spoiler, true);
+            return;
+        }
+        spoiler.addEventListener('click', function(e) {
+            if (spoiler.classList.contains('is-revealed') || _messageSelectionActive()) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (_consumePendingMessageHoldActivation(e, spoiler)) return;
+            _revealMessageSpoiler(spoiler);
+        });
+        spoiler.addEventListener('keydown', function(e) {
+            if (spoiler.classList.contains('is-revealed') || (e.key !== 'Enter' && e.key !== ' ')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            _revealMessageSpoiler(spoiler);
+        });
+    });
 }
 
 function _messageLinkActivationAllowed(link) {
-    var bubble = link && link.closest ? link.closest('.lxmf-msg') : null;
+    var bubble = link && link.closest ? link.closest('.msg-bubble') : null;
     return !_messageActionOwnsText(bubble, link) && !_messageSelectionIntersectsBubble(bubble);
 }
 
@@ -4935,12 +6762,12 @@ function _consumeMessagePointerContextSelection(bubble) {
 }
 
 function _messageContextMenuDisposition(target, bubble, now, selectionExistedBeforePointer) {
-    if (_messageLinkUsesNativeContext(target)) return 'native';
     // A contextmenu synthesized from the first action-opening hold belongs to
     // that exact gesture. Suppress it before considering the newly elevated
     // bubble; a real second hold has already cleared this pending record.
     if (_consumePendingMessageHoldContext(target, bubble, now)) return 'suppress';
-    var selectableText = target && target.closest && target.closest('.lxmf-msg-content');
+    if (_messageLinkUrlAt(target) && document.documentElement.dataset.inputModality !== 'touch') return 'actions';
+    var selectableText = target && target.closest && target.closest('.msg-text');
     var preserveSelection = selectionExistedBeforePointer === null ||
         typeof selectionExistedBeforePointer === 'undefined'
         ? _messageSelectionIntersectsBubble(bubble)
@@ -4996,17 +6823,17 @@ function _restoreRenderedMessageActionFocus(msgId, emoji, focusExpected) {
     if (!(focusExpected || _prefersKeyboardMessageFocus()) || !msgId) return;
     var container = document.getElementById('lxmf-messages');
     if (!container) return;
-    var bubble = Array.from(container.querySelectorAll('.lxmf-msg[data-msg-id]')).find(function(candidate) {
+    var bubble = Array.from(container.querySelectorAll('.msg-bubble[data-msg-id]')).find(function(candidate) {
         return candidate.getAttribute('data-msg-id') === msgId;
     });
     var target = null;
     if (emoji) {
-        target = Array.from(container.querySelectorAll('.reaction-pill[data-msg-id]')).find(function(candidate) {
+        target = Array.from(container.querySelectorAll('.msg-react[data-msg-id]')).find(function(candidate) {
             return candidate.getAttribute('data-msg-id') === msgId &&
                 candidate.getAttribute('data-emoji') === emoji;
         }) || null;
     }
-    if (!target && bubble) target = bubble.querySelector('.msg-actions-trigger');
+    if (!target) target = bubble;
     _focusMessageControl(target);
 }
 
@@ -5059,8 +6886,6 @@ function _copyToClipboard(text) {
 function _resolveMessageImageFile(msgData) {
     if (!msgData || !msgData.image) return Promise.reject(new Error('No image selected'));
     var image = msgData.image || {};
-    var filename = image.filename || 'image';
-    var mime = image.mime_type || image.mime || '';
     if (image.stored_name) {
         var cached = _getImageDownloadFile(image.stored_name);
         if (cached) return Promise.resolve(cached);
@@ -5069,11 +6894,7 @@ function _resolveMessageImageFile(msgData) {
             return file;
         });
     }
-    if (image.data_url) {
-        var file = _fileFromDataUrl(image.data_url, filename, mime);
-        if (file) return Promise.resolve(file);
-    }
-    return Promise.reject(new Error('Image data is not ready yet'));
+    return Promise.reject(new Error('The photo is not ready yet'));
 }
 
 function _messageFirstAttachment(msgData) {
@@ -5104,7 +6925,7 @@ function _messageMediaContextAction(msgData) {
         var image = msgData.image;
         var canCopyImage = _canCopyDownloadedImages();
         return {
-            label: canCopyImage ? 'Copy Image' : 'Save Image',
+            label: canCopyImage ? 'Copy image' : 'Save image',
             icon: canCopyImage ? 'copy' : 'save',
             run: function() {
                 if (!canCopyImage && image.stored_name && typeof isTauriMobile === 'function' && isTauriMobile()) {
@@ -5125,7 +6946,7 @@ function _messageMediaContextAction(msgData) {
     var attachment = _messageFirstAttachment(msgData);
     if (attachment) {
         return {
-            label: 'Save File',
+            label: 'Save file',
             icon: 'save',
             run: function() {
                 if (attachment.stored_name &&
@@ -5142,31 +6963,144 @@ function _messageMediaContextAction(msgData) {
     return null;
 }
 
-function _positionMsgContextMenu(menu, x, y, bubble) {
-    var margin = 10;
-    var rect = bubble ? bubble.getBoundingClientRect() : null;
-    var menuRect = menu.getBoundingClientRect();
-    var isMobileWidth = isCompactLayout();
-    var left = x;
-    var top = y;
+var MSG_ACTION_GAP = 8;
+var MSG_ACTION_EDGE = 12;
+var MSG_QUICK_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🔥'];
 
-    if (rect) {
-        left = isMobileWidth ? (window.innerWidth - menuRect.width) / 2 : x;
-        var above = rect.top - menuRect.height - 8;
-        var below = rect.bottom + 8;
-        top = above >= margin ? above : below;
+// Visible transcript band in layout-viewport coordinates: below the header
+// (and call strip), above the composer and the on-screen keyboard.
+function _messageActionBand() {
+    var vv = window.visualViewport;
+    var top = vv ? vv.offsetTop : 0;
+    var bottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+    ['lxmf-chat-top', 'lxst-call-strip'].forEach(function(id) {
+        var el = document.getElementById(id);
+        if (!el || el.hidden) return;
+        var r = el.getBoundingClientRect();
+        if (r.height > 0) top = Math.max(top, r.bottom);
+    });
+    var composer = document.getElementById('lxmf-composer');
+    if (composer && !composer.hidden) {
+        var cr = composer.getBoundingClientRect();
+        if (cr.height > 0) bottom = Math.min(bottom, cr.top);
+    }
+    return { top: top + MSG_ACTION_GAP, bottom: bottom - MSG_ACTION_GAP };
+}
+
+// The pressed message's box: its bubble, down to the reactions the row holds under it.
+function _messageActionRect(bubble, row) {
+    var r = bubble.getBoundingClientRect();
+    var rowRect = row && row.isConnected ? row.getBoundingClientRect() : r;
+    return { top: r.top, bottom: Math.max(r.bottom, rowRect.bottom), left: r.left, right: r.right };
+}
+
+// Arrow-key target within the menu. Groups are in on-screen order; the
+// reactions row moves with Left/Right (wrapping), the action rows with
+// Up/Down, and Up/Down at an edge crosses to the neighbouring group.
+function _messageActionKeyTarget(groups, current, key) {
+    var gi = -1;
+    var ii = -1;
+    groups.forEach(function(group, i) {
+        var j = group.items.indexOf(current);
+        if (j !== -1) { gi = i; ii = j; }
+    });
+    if (gi === -1) return null;
+    var items = groups[gi].items;
+    var horizontal = groups[gi].horizontal;
+    if (key === 'Home') return items[0];
+    if (key === 'End') return items[items.length - 1];
+    var enter = function(step) {
+        var next = groups[gi + step];
+        if (!next || !next.items.length) return null;
+        return next.horizontal || step > 0 ? next.items[0] : next.items[next.items.length - 1];
+    };
+    if (horizontal) {
+        if (key === 'ArrowLeft' || key === 'ArrowRight') {
+            return items[(ii + (key === 'ArrowRight' ? 1 : -1) + items.length) % items.length];
+        }
+        if (key === 'ArrowUp' || key === 'ArrowDown') return enter(key === 'ArrowDown' ? 1 : -1);
+        return null;
+    }
+    if (key !== 'ArrowUp' && key !== 'ArrowDown') return null;
+    var step = key === 'ArrowDown' ? 1 : -1;
+    return items[ii + step] || enter(step);
+}
+
+// Desktop: one kit menu under its anchor (above it when there is no room), docked inside
+// the transcript band when neither fits. Phone: the reactions above the pressed message
+// and the actions below it, placed by RS.kit.placeAround.
+function _layoutMessageActionPanels(state, allowScroll) {
+    var bubble = state.bubble;
+    if (!bubble || !bubble.isConnected) return null;
+    var menu = state.menu;
+    var placement;
+
+    if (state.atMessage) {
+        placement = RS.kit.placeAround({
+            rect: function() { return _messageActionRect(bubble, state.row); },
+            band: _messageActionBand,
+            upper: state.reactPanel,
+            lower: state.actionsPanel,
+            end: state.outbound,
+            scroller: document.getElementById('lxmf-messages'),
+            scroll: allowScroll,
+        });
+        menu.setAttribute('data-placement', placement);
+        return placement;
     }
 
-    left = Math.max(margin, Math.min(left, window.innerWidth - menuRect.width - margin));
-    top = Math.max(margin, Math.min(top, window.innerHeight - menuRect.height - margin));
-    menu.style.left = left + 'px';
-    menu.style.top = top + 'px';
+    var band = _messageActionBand();
+    var b = bubble.getBoundingClientRect();
+    var a = state.anchorRect || b;
+    var h = menu.offsetHeight;
+    var w = menu.offsetWidth;
+    var g = 4;
+    var menuTop;
+    // A message partly under the header (a keyboard opened it) keeps its menu inside the band.
+    if (a.bottom + g + h <= band.bottom) {
+        placement = 'below';
+        menuTop = Math.max(band.top, a.bottom + g);
+    } else if (a.top - g - h >= band.top) {
+        placement = 'above';
+        menuTop = a.top - g - h;
+    } else {
+        // Taller than the room around it: dock over the transcript, never over the chrome.
+        placement = 'dock';
+        menuTop = Math.max(band.top, Math.min(a.top, band.bottom - h));
+    }
+    var insets = safeAreaInsets();
+    var left = state.outbound ? a.right - w : a.left;
+    left = Math.max(MSG_ACTION_EDGE + insets.left,
+        Math.min(left, window.innerWidth - w - MSG_ACTION_EDGE - insets.right));
+    menu.style.left = Math.round(left) + 'px';
+    menu.style.top = Math.round(menuTop) + 'px';
+    menu.setAttribute('data-placement', placement);
+    return placement;
 }
 
 function _prepareMessageActionTarget(msgData, bubble, trigger, x, y) {
     return { bubble: bubble, trigger: trigger, x: x, y: y };
 }
 
+function _messageMenuButton(cls, action, glyph, label) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = cls;
+    btn.setAttribute('data-message-action', action);
+    btn.innerHTML = RS.kit.icon(glyph) + '<span class="lbl">' + escapeHtml(label) + '</span>';
+    return btn;
+}
+
+// Row order by presentation; '|' is a rule between groups that both have rows. Desktop leads with
+// what the message's state allows; a phone leads with Reply, Select, and Copy, Stop trying last.
+var MSG_MENU_ORDER = ['try-now', 'stop-trying', 'retry', 'delivery-details', '|',
+    'reply', 'copy-message', 'select', 'paper-qr', 'copy-paper-link', 'copy-link', 'media'];
+var MSG_AT_ORDER = ['reply', 'select', 'copy-message', 'paper-qr', 'copy-paper-link', 'copy-link', 'media', '|',
+    'try-now', 'retry', 'delivery-details', 'stop-trying'];
+
+// The message menu. Desktop: one kit menu, the reactions row on top. Phone: the reactions in a
+// capsule above the message and the actions in a card below it. opts: { focusDialog, linkUrl,
+// anchor (element) }.
 function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
     opts = opts || {};
     var preparedTarget = _prepareMessageActionTarget(msgData, bubble, trigger, x, y);
@@ -5182,14 +7116,15 @@ function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
     var container = document.getElementById('lxmf-messages');
     var row = bubble && bubble.closest ? bubble.closest('.msg-row') : null;
     if (!row && container && msgData.id) {
-        var target = container.querySelector('[data-msg-id="' + msgData.id + '"]');
+        var target = _findRenderedMessageBubble(container, msgData.id);
         row = target && target.closest ? target.closest('.msg-row') : null;
     }
-    if (container) container.classList.add('msg-action-mode');
-    if (row) row.classList.add('msg-action-selected');
+    var atMessage = isCompactLayout();
+    if (container) container.classList.add('is-acting');
+    if (row) row.classList.add('is-pressed');
 
     var menu = document.createElement('div');
-    menu.className = 'msg-context-menu msg-action-menu';
+    menu.className = atMessage ? 'msg-at' : 'ui-menu ui-pop msg-menu';
     menu.setAttribute('role', 'dialog');
     menu.setAttribute('aria-modal', 'false');
     menu.setAttribute('aria-label', 'Message actions');
@@ -5197,12 +7132,13 @@ function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
     menu.addEventListener('touchstart', _preventMessageActionFocusSteal, { passive: false });
 
     var reactBar = document.createElement('div');
-    reactBar.className = 'msg-quick-react';
-    var quickEmojis = ['\u2764\uFE0F', '\uD83D\uDC4D', '\uD83D\uDE02', '\uD83D\uDE2E', '\uD83D\uDE22', '\uD83D\uDD25'];
-    quickEmojis.forEach(function(em) {
+    reactBar.className = atMessage ? 'msg-quick ui-pop--at' : 'msg-quick';
+    reactBar.setAttribute('role', 'group');
+    reactBar.setAttribute('aria-label', 'Reactions');
+    MSG_QUICK_REACTIONS.forEach(function(em) {
         var btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'quick-react-emoji';
+        btn.className = 'msg-quick-btn';
         btn.textContent = em;
         btn.setAttribute('data-message-action', 'reaction:' + em);
         var hasOwnReaction = _hasOwnReaction(msgData.id, em);
@@ -5218,10 +7154,10 @@ function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
 
     var plusBtn = document.createElement('button');
     plusBtn.type = 'button';
-    plusBtn.className = 'quick-react-plus';
-    plusBtn.textContent = '+';
-    plusBtn.title = 'More emoji';
-    plusBtn.setAttribute('aria-label', 'More emoji');
+    plusBtn.className = 'ui-icon-btn ui-icon-btn--sm msg-quick-more';
+    plusBtn.innerHTML = RS.kit.icon('smile-plus');
+    plusBtn.title = 'More reactions';
+    plusBtn.setAttribute('aria-label', 'More reactions');
     plusBtn.setAttribute('data-message-action', 'reaction-more');
     _bindMessageFocusPreservingActivation(plusBtn, function() {
         var shouldRestoreComposer = _messageActionShouldPreserveComposer();
@@ -5257,30 +7193,56 @@ function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
     menu.appendChild(reactBar);
 
     var actions = document.createElement('div');
-    actions.className = 'msg-context-actions';
+    actions.className = atMessage ? 'ui-menu ui-pop--at msg-menu-items' : 'msg-menu-items';
+    var itemClass = 'ui-menu-item';
+    var rows = {};
+    function add(btn, handler) {
+        _bindMessageFocusPreservingActivation(btn, handler);
+        rows[btn.getAttribute('data-message-action')] = btn;
+    }
 
-    var replyBtn = document.createElement('button');
-    replyBtn.className = 'msg-ctx-btn msg-ctx-reply';
-    replyBtn.type = 'button';
-    replyBtn.setAttribute('data-message-action', 'reply');
-    replyBtn.innerHTML = _messageActionIcon('reply') + '<span>Reply</span>';
-    _bindMessageFocusPreservingActivation(replyBtn, function() {
+    if (_messageIsWaiting(msgData)) {
+        add(_messageMenuButton(itemClass + ' msg-ctx-try-now', 'try-now', 'refresh', 'Try now'), function() {
+            var shouldRestoreComposer = _messageActionShouldPreserveComposer();
+            _dismissContextMenu();
+            _tryWaitingLxmfMessage(msgData);
+            _restoreLxmfComposerKeyboard(shouldRestoreComposer);
+        });
+        add(_messageMenuButton(itemClass + ' msg-ctx-stop-trying', 'stop-trying', 'x', 'Stop trying'), function() {
+            var shouldRestoreComposer = _messageActionShouldPreserveComposer();
+            _dismissContextMenu();
+            _stopWaitingLxmfMessage(msgData);
+            _restoreLxmfComposerKeyboard(shouldRestoreComposer);
+        });
+    }
+
+    if (_messageCanRetry(msgData)) {
+        add(_messageMenuButton(itemClass + ' msg-ctx-retry', 'retry', 'refresh', 'Retry…'), function() {
+            var anchorBubble = state.bubble;
+            _dismissContextMenu({ restoreFocus: false });
+            _openRetryMethodPopover(msgData, anchorBubble);
+        });
+    }
+
+    if (_messageHasDeliveryDetails(msgData) && RS.deliveryDetails) {
+        add(_messageMenuButton(itemClass + ' msg-ctx-delivery', 'delivery-details', 'info', 'Delivery details'), function() {
+            var anchorBubble = state.bubble;
+            _dismissContextMenu({ restoreFocus: false });
+            _openDeliveryDetails(msgData, anchorBubble);
+        });
+    }
+
+    add(_messageMenuButton(itemClass + ' msg-ctx-reply', 'reply', 'reply', 'Reply'), function() {
         _dismissContextMenu();
         setReplyTarget(msgData);
         if (typeof haptic === 'function') haptic('light');
     });
-    actions.appendChild(replyBtn);
 
-    var content = bubble && bubble.querySelector ? bubble.querySelector('.lxmf-msg-content') : null;
-    var messageText = _messageDisplayContent(msgData, !!(msgData && msgData.audio));
+    var content = bubble && bubble.querySelector ? bubble.querySelector('.msg-text') : null;
+    var messageText = _messageCopyText(msgData, content);
     var hasText = !!(content && String(messageText || '').trim());
     if (hasText) {
-        var copyBtn = document.createElement('button');
-        copyBtn.className = 'msg-ctx-btn msg-ctx-copy';
-        copyBtn.type = 'button';
-        copyBtn.setAttribute('data-message-action', 'copy-message');
-        copyBtn.innerHTML = _messageActionIcon('copy') + '<span>Copy Message</span>';
-        _bindMessageFocusPreservingActivation(copyBtn, function() {
+        add(_messageMenuButton(itemClass + ' msg-ctx-copy', 'copy-message', 'copy', 'Copy'), function() {
             var shouldRestoreComposer = _messageActionShouldPreserveComposer();
             _dismissContextMenu();
             _copyToClipboard(messageText).then(function(ok) {
@@ -5297,17 +7259,57 @@ function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
                 _restoreLxmfComposerKeyboard(shouldRestoreComposer);
             });
         });
-        actions.appendChild(copyBtn);
+    }
+
+    if (_messageSelectable(msgData)) {
+        var isSelected = _messageSelectionActive() && _msgSelection.ids.indexOf(msgData.id) !== -1;
+        add(_messageMenuButton(itemClass + ' msg-ctx-select', 'select', 'square-check', isSelected ? 'Deselect' : 'Select'), function() {
+            _dismissContextMenu({ restoreFocus: false });
+            if (isSelected) _toggleMessageSelection(msgData);
+            else _selectMessage(msgData);
+            if (typeof haptic === 'function') haptic('light');
+        });
+    }
+
+    if (msgData.direction === 'outbound' && _messageIsPaper(msgData)) {
+        add(_messageMenuButton(itemClass + ' msg-ctx-paper-qr', 'paper-qr', 'qr', 'Show QR code'), function() {
+            _dismissContextMenu({ restoreFocus: false });
+            _openPaperMessageShare(msgData);
+        });
+        add(_messageMenuButton(itemClass + ' msg-ctx-paper-link', 'copy-paper-link', 'copy', 'Copy paper link'), function() {
+            var shouldRestoreComposer = _messageActionShouldPreserveComposer();
+            _dismissContextMenu();
+            _paperUriForMessage(msgData).then(function(uri) {
+                return _copyToClipboard(uri);
+            }).then(function(ok) {
+                showToast(ok ? 'Paper link copied' : 'Could not copy', ok ? 'toast-success' : 'toast-error', 1600);
+                _restoreLxmfComposerKeyboard(shouldRestoreComposer);
+            }).catch(function() {
+                showToast('Could not copy', 'toast-error', 1800);
+                _restoreLxmfComposerKeyboard(shouldRestoreComposer);
+            });
+        });
+    }
+
+    if (opts.linkUrl) {
+        var linkUrl = opts.linkUrl;
+        add(_messageMenuButton(itemClass + ' msg-ctx-copy-link', 'copy-link', 'copy', 'Copy link'), function() {
+            var shouldRestoreComposer = _messageActionShouldPreserveComposer();
+            _dismissContextMenu();
+            _copyToClipboard(linkUrl).then(function(ok) {
+                showToast(ok ? 'Link copied' : 'Could not copy', ok ? 'toast-success' : 'toast-error', 1600);
+                if (typeof haptic === 'function') haptic(ok ? 'success' : 'warning');
+                _restoreLxmfComposerKeyboard(shouldRestoreComposer);
+            }).catch(function() {
+                showToast('Could not copy', 'toast-error', 1800);
+                _restoreLxmfComposerKeyboard(shouldRestoreComposer);
+            });
+        });
     }
 
     var mediaAction = _messageMediaContextAction(msgData);
     if (mediaAction) {
-        var mediaBtn = document.createElement('button');
-        mediaBtn.className = 'msg-ctx-btn msg-ctx-media';
-        mediaBtn.type = 'button';
-        mediaBtn.setAttribute('data-message-action', 'media');
-        mediaBtn.innerHTML = _messageActionIcon(mediaAction.icon) + '<span>' + mediaAction.label + '</span>';
-        _bindMessageFocusPreservingActivation(mediaBtn, function() {
+        add(_messageMenuButton(itemClass + ' msg-ctx-media', 'media', mediaAction.icon === 'save' ? 'download' : 'copy', mediaAction.label), function() {
             var shouldRestoreComposer = _messageActionShouldPreserveComposer();
             _dismissContextMenu();
             mediaAction.run().then(function(ok) {
@@ -5322,34 +7324,109 @@ function _showMsgContextMenu(msgData, x, y, bubble, trigger, opts) {
                 _restoreLxmfComposerKeyboard(shouldRestoreComposer);
             });
         });
-        actions.appendChild(mediaBtn);
     }
 
+    function rule(parent) {
+        var sep = document.createElement('div');
+        sep.className = 'ui-menu-sep';
+        sep.setAttribute('role', 'separator');
+        parent.appendChild(sep);
+    }
+    var ruleDue = false;
+    (atMessage ? MSG_AT_ORDER : MSG_MENU_ORDER).forEach(function(key) {
+        if (key === '|') {
+            ruleDue = actions.children.length > 0;
+            return;
+        }
+        if (!rows[key]) return;
+        if (ruleDue) rule(actions);
+        ruleDue = false;
+        actions.appendChild(rows[key]);
+    });
+
+    if (!atMessage) rule(menu);
     menu.appendChild(actions);
+    menu.addEventListener('keydown', function(e) {
+        if (/^(Arrow(Up|Down|Left|Right)|Home|End|Tab)$/.test(e.key)) menu.classList.add('msg-action-keyboard');
+        if (!/^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(e.key)) return;
+        // On-screen order: on a phone the card can sit above the reactions.
+        var groups = [
+            { panel: reactBar, items: Array.from(reactBar.querySelectorAll('button')), horizontal: true },
+            { panel: actions, items: Array.from(actions.querySelectorAll('button')), horizontal: false },
+        ].filter(function(group) { return group.panel.isConnected; }).sort(function(a, b) {
+            return a.panel.getBoundingClientRect().top - b.panel.getBoundingClientRect().top;
+        });
+        var target = _messageActionKeyTarget(groups, document.activeElement, e.key);
+        if (!target) return;
+        e.preventDefault();
+        _focusMessageControl(target);
+    });
 
     document.body.appendChild(menu);
-    if (trigger) trigger.setAttribute('aria-expanded', 'true');
-    _activeContextMenu = {
+    if (trigger && trigger.hasAttribute && trigger.hasAttribute('aria-expanded')) trigger.setAttribute('aria-expanded', 'true');
+    var anchorEl = opts.anchor || null;
+    var anchorRect = anchorEl ? anchorEl.getBoundingClientRect()
+        : (typeof x === 'number' && typeof y === 'number' && !opts.focusDialog ? { left: x, right: x, top: y, bottom: y } : null);
+    var state = {
         menu: menu,
+        reactPanel: reactBar,
+        actionsPanel: actions,
         bubble: bubble,
         row: row,
         container: container,
         trigger: trigger,
+        anchorRect: anchorRect,
+        atMessage: atMessage,
         msgId: msgData.id,
+        outbound: msgData.direction === 'outbound',
         ownerHash: _canonicalConversationHash(lxmfActiveContact),
         restoreFocusExpected: !!opts.focusDialog,
         preserveComposerKeyboard: preserveComposerKeyboard,
     };
-    _positionMsgContextMenu(menu, x, y, bubble);
+    var repositionFrame = 0;
+    state.reposition = function() {
+        if (repositionFrame) return;
+        repositionFrame = requestAnimationFrame(function() {
+            repositionFrame = 0;
+            if (_activeContextMenu !== state) return;
+            var band = _messageActionBand();
+            var r = state.bubble && state.bubble.isConnected ? state.bubble.getBoundingClientRect() : null;
+            if (!r || r.bottom < band.top || r.top > band.bottom) {
+                _dismissContextMenu({ restoreFocus: false });
+                return;
+            }
+            if (state.anchorEl && state.anchorEl.isConnected) state.anchorRect = state.anchorEl.getBoundingClientRect();
+            _layoutMessageActionPanels(state, false);
+        });
+    };
+    state.anchorEl = anchorEl;
+    _activeContextMenu = state;
+    window.addEventListener('resize', state.reposition);
+    if (container) container.addEventListener('scroll', state.reposition, { passive: true });
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', state.reposition);
+        window.visualViewport.addEventListener('scroll', state.reposition);
+    }
+    _layoutMessageActionPanels(state, true);
     if (opts.focusDialog) {
         _focusMessageControl(menu.querySelector('button'));
     }
 }
 
 function _handleMessageActionPointer(e) {
+    if (_retryMethodMenu) {
+        if (_retryMethodMenu.handle.el.contains(e.target)) return;
+        if (_dismissContextMenu({ restoreFocus: false, flushDeferredRender: false })) {
+            _scheduleDeferredConversationRenderAfterPointer();
+        }
+        return;
+    }
     if (_activeContextMenu) {
         var menu = _activeContextMenu.menu;
         if (menu && menu.contains(e.target)) return;
+        // Its own trigger toggles the menu on click.
+        var trigger = _activeContextMenu.trigger;
+        if (trigger && trigger !== _activeContextMenu.bubble && trigger.contains && trigger.contains(e.target)) return;
         // The elevated bubble is the mobile native-selection surface. Keep
         // both it and the transcript DOM alive while a second hold begins.
         if (_messageActionOwnsText(_activeContextMenu.bubble, e.target)) return;
@@ -5357,6 +7434,45 @@ function _handleMessageActionPointer(e) {
             _scheduleDeferredConversationRenderAfterPointer();
         }
     }
+}
+
+var COPY_BLOCK_TAGS = /^(P|DIV|LI|PRE|BLOCKQUOTE|H1|H2|H3|UL|OL)$/;
+
+function _copyTextOf(node, out) {
+    if (node.nodeType === 3) { out.push(node.nodeValue); return; }
+    if (node.nodeType !== 1 && node.nodeType !== 11) return;
+    if (node.nodeType === 1) {
+        if (node.tagName === 'BR') { out.push('\n'); return; }
+        if (node.classList.contains('md-code-head') || node.tagName === 'BUTTON') return;
+        if (node.classList.contains('md-spoiler') && !node.classList.contains('is-revealed')) {
+            out.push('[Spoiler]');
+            return;
+        }
+    }
+    var block = node.nodeType === 1 && COPY_BLOCK_TAGS.test(node.tagName);
+    if (block && out.length && !/\n$/.test(out[out.length - 1])) out.push('\n');
+    for (var child = node.firstChild; child; child = child.nextSibling) _copyTextOf(child, out);
+    if (block) out.push('\n');
+}
+
+// WebKit copies text under user-select:none and inert, so a selection that
+// touches a covered spoiler is rewritten with [Spoiler] in its place.
+function _handleSpoilerCopy(e) {
+    var selection = window.getSelection ? window.getSelection() : null;
+    if (!selection || selection.isCollapsed || !selection.rangeCount || !e.clipboardData) return;
+    var range = selection.getRangeAt(0);
+    var container = document.getElementById('lxmf-messages');
+    if (!container || !container.contains(range.commonAncestorContainer)) return;
+    var startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    var fragment = range.cloneContents();
+    var startCovered = startEl && startEl.closest && startEl.closest('.md-spoiler:not(.is-revealed)');
+    if (!startCovered && !fragment.querySelector('.md-spoiler:not(.is-revealed)')) return;
+    var parts = [];
+    if (startCovered) parts.push('[Spoiler]');
+    _copyTextOf(fragment, parts);
+    var text = parts.join('').replace(/\u200B?(\[Spoiler\])(\[Spoiler\])*/g, '$1').replace(/\n{3,}/g, '\n\n').trim();
+    e.clipboardData.setData('text/plain', text);
+    e.preventDefault();
 }
 
 function _handleNativeMessageCopy() {
@@ -5377,21 +7493,35 @@ function _handleNativeMessageCopy() {
 document.addEventListener('pointerdown', _handleMessageActionPointer, true);
 document.addEventListener('mousedown', _handleMessageActionPointer, true);
 document.addEventListener('copy', _handleNativeMessageCopy, true);
+document.addEventListener('copy', _handleSpoilerCopy, true);
 document.addEventListener('keydown', function(e) {
     if (e.key !== 'Escape') return;
-    if (_dismissContextMenu()) {
+    if (_dismissContextMenu() ||
+            (!(_msgSelection && _msgSelection.pending) && _clearMessageSelection())) {
         e.preventDefault();
     }
 }, true);
+document.addEventListener('click', _handleMessageSelectionClick, true);
+document.addEventListener('keydown', function(e) {
+    if ((e.key !== 'Delete' && e.key !== 'Backspace') || !_messageSelectionActive()) return;
+    var target = e.target;
+    if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+    e.preventDefault();
+    _deleteSelectedMessages();
+});
 
 window.RS = window.RS || {};
 window.RS.closeMessageActionMenu = function() {
-    if (_activeContextMenu) {
+    if (_activeContextMenu || _retryMethodMenu) {
         _dismissContextMenu();
         return true;
     }
-    return false;
+    return _clearMessageSelection();
 };
+
+RS.listen('messages_deleted', function(data) {
+    if (data && data.hash && Array.isArray(data.ids)) _removeConversationMessages(data.hash, data.ids);
+});
 
 RS.listen('reaction_update', function(data) {
     if (data.message_id) {
@@ -5415,38 +7545,6 @@ RS.listen('reaction_update', function(data) {
     }
 })();
 
-function addLxmfContact() {
-    var hashInput = document.getElementById('lxmf-add-hash');
-    var nameInput = document.getElementById('lxmf-add-name');
-    var hash = hashInput.value.trim();
-    var name = nameInput.value.trim();
-
-    if (!hash || hash.length < 16) {
-        showPreConditionToast('Enter a valid identity hash (at least 16 hex chars)');
-        return;
-    }
-
-    if (!/^[0-9a-fA-F]+$/.test(hash)) {
-        showPreConditionToast('Hash must contain only hex characters (0-9, a-f)');
-        return;
-    }
-
-    if (hash.length > 64) {
-        showPreConditionToast('Hash is too long (maximum 64 characters)');
-        return;
-    }
-
-    RS.invokeOrToast('add_contact', {
-        args: {
-            hash: hash,
-            display_name: name || null,
-        }
-    }, 'Could not add contact');
-
-    hashInput.value = '';
-    nameInput.value = '';
-}
-
 RS.listen('lxmf_identity', function(data) {
     var nextIdentityHash = (data && (data.hash || data.identity_hash)) || null;
     if (_imageCacheIdentityHash && nextIdentityHash !== _imageCacheIdentityHash) {
@@ -5454,35 +7552,12 @@ RS.listen('lxmf_identity', function(data) {
     }
     _imageCacheIdentityHash = nextIdentityHash;
     lxmfIdentity = data;
-    var el = document.getElementById('lxmf-own-hash');
-    if (el && data.hash) {
-        el.innerHTML = copyableHash(data.hash, 16);
-    }
-    var avatarEl = document.getElementById('msg-profile-avatar');
-    var nameEl = document.getElementById('msg-profile-name');
-    var statusEl = document.getElementById('msg-profile-status');
-    if (avatarEl && data.hash) {
-        avatarEl.innerHTML = identityAvatar(data.hash, 36);
-    }
-    if (nameEl && data.display_name) {
-        nameEl.textContent = data.display_name;
-    }
-    if (typeof syncActiveProfileStatusFromPayload === 'function') {
-        syncActiveProfileStatusFromPayload(data);
-    } else if (statusEl && data.status) {
-        statusEl.textContent = data.status;
-    }
-    // Re-render so we exclude self from the peer list.
-    if (typeof renderConnectionsTable === 'function' && typeof PeersCache !== 'undefined' && PeersCache) {
-        renderConnectionsTable(PeersCache.enriched());
-    }
+    if (typeof syncActiveProfileStatusFromPayload === 'function') syncActiveProfileStatusFromPayload(data);
 });
 
 // Pre-warmed at startup; re-emitted on every conversation-touching command.
 RS.listen('conversations_update', function(data) {
-    lxmfConversations = Array.isArray(data) ? data : [];
-    _conversationsFirstLoadDone = true;
-    _renderConversationsFromCache(lxmfConversations);
+    _acceptConversations(data);
     if (typeof PeersCache !== 'undefined' && PeersCache &&
         typeof PeersCache.visibilityContextChanged === 'function') {
         PeersCache.visibilityContextChanged();
@@ -5500,14 +7575,28 @@ if (typeof PeersCache !== 'undefined' && PeersCache && typeof PeersCache.subscri
 RS.listen('contacts_update', function(data) {
     lxmfContacts = normalizeContactList(data);
     // peer_updated emissions handle PeersCache; no optimistic patch needed.
-    renderContactList();
     if (typeof renderStandaloneContactList === 'function') renderStandaloneContactList();
     _refreshRenderedConversationNames();
     renderVoiceUi();
 });
 
+// The one toast a block or unblock shows, wherever it was asked for, naming the person.
+function _blockedPersonName(hash, entry) {
+    if (entry && entry.display_name) return entry.display_name;
+    var info = hash ? _conversationNameInfo(hash, null, false) : null;
+    return info && !info.isHash ? info.name : '';
+}
+
 RS.listen('contact_blocked', function(data) {
-    if (typeof showToast === 'function') showToast('User blocked', 'toast-success', 2000);
+    if (data && data.hash && typeof blockedPeople !== 'undefined') {
+        blockedPeople.add({ hash: data.hash, display_name: data.display_name || '',
+            is_network_blocked: !!data.blackholed, is_blackhole_pending: !!data.blackhole_pending });
+    }
+    var blockedName = _blockedPersonName(data && data.hash, data);
+    if (typeof showToast === 'function') {
+        if (data && data.blackhole_pending) showToast('Blocked. Network filtering starts after their next announce.', 'toast-warning', 5000);
+        else showToast(blockedName ? 'Blocked ' + blockedName : 'Blocked', 'toast-success', 2000);
+    }
     // Optimistic removal; idempotent peer_removed event will follow.
     if (data && data.hash && typeof PeersCache !== 'undefined' && PeersCache) {
         PeersCache.applyRemoved(data.hash);
@@ -5516,39 +7605,40 @@ RS.listen('contact_blocked', function(data) {
 });
 
 RS.listen('contact_unblocked', function(data) {
-    if (typeof showToast === 'function') showToast('User unblocked', 'toast-success', 2000);
+    var hash = data && data.hash;
+    var unblockedName = _blockedPersonName(hash, hash && typeof blockedPeople !== 'undefined' ? blockedPeople.remove(hash) : null);
+    if (typeof showToast === 'function') showToast(unblockedName ? 'Unblocked ' + unblockedName : 'Unblocked', 'toast-success', 2500);
     if (typeof refreshPeersList === 'function') refreshPeersList();
-});
-
-RS.listen('conversation_update', function(data) {
-    if (!data) return;
-    var hash = _canonicalConversationHash(data.hash);
-    var messages = _mergeConversationMessages(hash, data.messages || []);
-    cacheSet(hash, messages);
-    if (hash === _canonicalConversationHash(lxmfActiveContact)) {
-        lxmfConversation = messages;
-        renderConversation({ stickToBottom: true });
-    }
 });
 
 RS.listen('lxmf_message', function(msg) {
     if (!msg) return;
     msg.source = _canonicalConversationHash(msg.source);
     msg.destination = _canonicalConversationHash(msg.destination);
+    msg.thread = _canonicalConversationThread(msg.thread);
     var activeHash = _canonicalConversationHash(lxmfActiveContact);
     var appForeground = _lxmfAttentionForeground();
-    var conversationVisible = _isConversationActivelyVisible(msg.source);
-    if (msg.source === activeHash || msg.destination === activeHash) {
+    var conversationVisible = _isConversationActivelyVisible(msg.source, msg.thread);
+    var forActiveContact = msg.source === activeHash || msg.destination === activeHash;
+    if (forActiveContact && msg.thread === lxmfActiveThread) {
         // Dedupe reconnect replays.
         var isDupe = msg.id && lxmfConversation.some(function(m) { return m.id === msg.id; });
         if (isDupe) return;
+        var transcript = document.getElementById('lxmf-messages');
+        if (msg.direction === 'inbound' && msg.id && transcript && !RS.chatScroll.isFollowing(transcript)) {
+            _jumpNewIds.push(msg.id);
+        }
         lxmfConversation.push(msg);
-        cacheSet(activeHash, lxmfConversation.slice());
+        _cacheActiveConversation();
         renderConversation({ stickToBottom: true });
         if (conversationVisible) {
-            RS.invoke('mark_read', { hash: msg.source }).catch(function() {});
+            RS.invoke('mark_read', { hash: msg.source, thread: msg.thread || null }).catch(function() {});
         }
+    } else if (forActiveContact) {
+        _refreshActiveConversationThreads();
     }
+    // Paper rows are filed by the user's own action, so they never alert; nor does a muted chat.
+    if (_messageIsPaper(msg) || _messageIsNote(msg) || _conversationIsMuted(msg.source)) return;
     if (appForeground && !conversationVisible) {
         var fromLabel = _messageSourceName(msg);
         var hasAudio = !!msg.audio;
@@ -5559,53 +7649,112 @@ RS.listen('lxmf_message', function(msg) {
                 ? 'New message with attachment from ' + fromLabel
                 : 'New message from ' + fromLabel);
         var sourceHash = msg.source;
-        showToast(toastMsg, 'toast-action', 4000, function() { openConversationWith(sourceHash); });
+        var sourceThread = msg.thread;
+        showToast(toastMsg, 'toast-action', 4000, function() {
+            openConversationWith(sourceHash, { thread: sourceThread });
+        });
     }
-    // Tauri notifications are emitted by the runtime. This fallback is only
+    // In Tauri the app's native side posts alerts (alerts.rs). This fallback is only
     // for a background browser, where the last selected chat is not visible.
+    // It shows what Previews allows, as every platform does (Neither when unread).
     if (!window.__TAURI_INTERNALS__ && !appForeground && typeof rsNotify !== 'undefined') {
         var notifFrom = _messageSourceName(msg);
-        var notifBody = (msg.content || '').substring(0, 120) || 'New message';
-        rsNotify.send({
-            title: 'Message from ' + notifFrom,
-            body: notifBody,
-            tag: 'lxmf-' + msg.source,
-            onClick: function() { openConversationWith(msg.source); }
+        var notifBody = _messagePlainContent(msg, !!msg.audio).substring(0, 120) || 'New message received.';
+        Promise.resolve(RS.invoke('api_notification_settings')).catch(function() { return null; }).then(function(settings) {
+            var level = (settings && settings.preview) || 'neither';
+            var named = level === 'name_only' || level === 'name_and_message';
+            rsNotify.send({
+                title: named ? 'Message from ' + notifFrom + '.' : 'Ratspeak',
+                body: level === 'name_and_message' ? notifBody : 'New message received.',
+                tag: named ? 'lxmf-' + msg.source : 'lxmf-messages',
+                onClick: function() { openConversationWith(msg.source, { thread: msg.thread }); }
+            });
         });
     }
 });
 
 document.addEventListener('rs-lifecycle-foreground-handled', function() {
     if (_isConversationActivelyVisible(lxmfActiveContact)) {
-        RS.invoke('mark_read', { hash: _canonicalConversationHash(lxmfActiveContact) }).catch(function() {});
+        RS.invoke('mark_read', {
+            hash: _canonicalConversationHash(lxmfActiveContact),
+            thread: lxmfActiveThread || null,
+        }).catch(function() {});
     }
 });
+
+// The ✕ says it in an open chat; elsewhere one toast names the chat.
+function _noticeUndeliveredMessage(destination, reason) {
+    // Turning Keep trying off ends every waiting message at once; the marks show it.
+    if (reason === 'keep_trying_off') return;
+    var hash = _canonicalConversationHash(destination);
+    if (!hash || !_lxmfAttentionForeground() || _isConversationActivelyVisible(hash, lxmfActiveThread)) return;
+    var info = _conversationNameInfo(hash, null, false);
+    var name = (info && info.name) || _hashFallbackName(hash);
+    if (reason === 'wait_expired') {
+        showToast('Message to ' + name + ' not delivered after 24 hours', 'toast-action', 4000, function() {
+            openConversationWith(hash);
+        });
+        return;
+    }
+    showToast('Message to ' + name + ' not delivered', 'toast-action', 4000, function() {
+        openConversationWith(hash);
+    });
+}
+
+// The state a delivery step leaves a message in, or null when it changes nothing.
+function _messageStateAfterStep(current, step) {
+    var resolvedState = (step === 'error') ? 'failed' : step;
+    // Paper is filed by the user and never arrives as a step.
+    if (_isTerminalMessageState(resolvedState) && resolvedState !== 'paper') {
+        // A proof outranks an earlier outcome; nothing else leaves one.
+        var proofOutranks = resolvedState === 'delivered' &&
+            current !== 'rejected' && current !== 'paper';
+        return (!_isTerminalMessageState(current) || proofOutranks) ? resolvedState : null;
+    }
+    if (_isTerminalMessageState(current)) return null;
+    if (resolvedState === 'waiting') return 'waiting';
+    // A waiting message leaves only by the `sending` of a new attempt.
+    if (current === 'waiting') return resolvedState === 'sending' ? 'sending' : null;
+    return _isInFlightStep(resolvedState) ? resolvedState : null;
+}
+
+// Move a message on its way by `step`. As the outbox records it, a copy of
+// this attempt that left keeps the check through the attempt's later steps.
+function _moveMessageOnItsWay(msg, step) {
+    if (!_isInFlightStep(step) || !_messageStateAfterStep(msg.state, step)) return;
+    if (msg.state === 'sent' || step === 'sent') msg.copy_sent = true;
+    msg.state = step;
+}
 
 RS.listen('lxmf_step', function(data) {
     // Remap optimistic client_msg_id to canonical server msg_id.
     if (data.client_msg_id && data.msg_id) {
-        for (var ri = 0; ri < lxmfConversation.length; ri++) {
-            if (lxmfConversation[ri].id === data.client_msg_id) {
-                lxmfConversation[ri].id = data.msg_id;
-                break;
-            }
-        }
+        _adoptCanonicalMessageId(lxmfConversation, data.client_msg_id, data.msg_id);
         if (data.step === 'cancelled') {
             delete _pendingLxmfCancelByClientId[data.client_msg_id];
         } else {
             _flushPendingLxmfCancel(data.client_msg_id, data.msg_id);
         }
     }
+    // A stamp is made while a message is sending; any later step ends it.
+    var stampingEnded = false;
+    lxmfConversation.forEach(function(msg) {
+        if (data.step !== 'sending' && data.msg_id && msg.id === data.msg_id && msg.delivery_stamping) {
+            delete msg.delivery_stamping;
+            stampingEnded = true;
+        }
+    });
+    if (stampingEnded) {
+        _cacheActiveConversation();
+        renderConversation();
+    }
     if (data.step === 'delivered' || data.step === 'propagated' || data.step === 'failed' || data.step === 'cancelled' || data.step === 'timeout' || data.step === 'error' || data.step === 'rejected') {
         var resolvedState = (data.step === 'error') ? 'failed' : data.step;
-        // `propagated` is terminal alongside `delivered`/`failed`/`cancelled`/
-        // `rejected` — see db::update_message_state for the matching guard.
-        var terminalStates = ['delivered', 'propagated', 'failed', 'cancelled', 'rejected', 'timeout'];
         var matched = false;
         var eventMsgId = data.msg_id || data.client_msg_id;
         lxmfConversation.forEach(function(msg) {
             if (eventMsgId && msg.id === eventMsgId) {
-                if (terminalStates.indexOf(msg.state) === -1) {
+                if (_messageStateAfterStep(msg.state, data.step)) {
                     msg.state = resolvedState;
                     if (data.rtt_ms) msg.rtt = data.rtt_ms;
                     if (data.method) msg.delivery_method = data.method;
@@ -5627,33 +7776,38 @@ RS.listen('lxmf_step', function(data) {
         renderConversation();
         if (data.client_msg_id) delete _pendingLxmfCancelByClientId[data.client_msg_id];
     }
-    var inFlightSteps = [
-        'sent',
-        'routing',
-        'propagating',
-        'resolving',
-        'link_establishing',
-        'sending_via_link',
-        'resource_link_ready',
-        'resource_advertised',
-        'resource_transferring',
-        'resource_waiting_for_proof',
-        'reusing_direct_link',
-        'reusing_backchannel'
-    ];
-    if (inFlightSteps.indexOf(data.step) !== -1) {
+    if (_isInFlightStep(data.step)) {
         lxmfConversation.forEach(function(msg) {
             if (data.msg_id && msg.id === data.msg_id) {
-                if (!_isTerminalMessageState(msg.state)) msg.state = data.step;
+                _moveMessageOnItsWay(msg, data.step);
                 if (data.method) msg.delivery_method = data.method;
             }
         });
         _cacheActiveConversation();
         renderConversation();
     }
+    // `waiting` parks a message on its way; the `sending` of a new attempt takes it out.
+    if (data.step === 'waiting' || data.step === 'sending') {
+        var parkedOrWoken = false;
+        lxmfConversation.forEach(function(msg) {
+            if (data.msg_id && msg.id === data.msg_id && _messageStateAfterStep(msg.state, data.step)) {
+                msg.state = data.step;
+                if (data.step === 'sending') msg.copy_sent = false;
+                if (data.method) msg.delivery_method = data.method;
+                delete msg.delivery_progress;
+                delete msg.delivery_link_id;
+                delete msg.delivery_representation;
+                parkedOrWoken = true;
+            }
+        });
+        if (parkedOrWoken) {
+            _cacheActiveConversation();
+            renderConversation();
+        }
+    }
 
-    if (data.step === 'timeout') {
-        showToast('Message timed out. The recipient may be unreachable.', 'toast-error', 5000);
+    if (data.step === 'failed' || data.step === 'timeout') {
+        _noticeUndeliveredMessage(data.destination, data.reason);
     }
     if (data.step === 'error') {
         showToast(data.message || 'Send error', 'toast-error', 5000);
@@ -5664,39 +7818,27 @@ RS.listen('lxmf_step', function(data) {
 });
 
 RS.listen('lxmf_delivery_progress', function(data) {
+    var changed = false;
     if (data.client_msg_id && data.msg_id) {
-        for (var ri = 0; ri < lxmfConversation.length; ri++) {
-            if (lxmfConversation[ri].id === data.client_msg_id) {
-                lxmfConversation[ri].id = data.msg_id;
-                break;
-            }
-        }
+        if (_adoptCanonicalMessageId(lxmfConversation, data.client_msg_id, data.msg_id)) changed = true;
         _flushPendingLxmfCancel(data.client_msg_id, data.msg_id);
     }
-    var inFlightSteps = [
-        'routing',
-        'propagating',
-        'link_establishing',
-        'sending_via_link',
-        'resource_link_ready',
-        'resource_advertised',
-        'resource_transferring',
-        'resource_waiting_for_proof',
-        'reusing_direct_link',
-        'reusing_backchannel'
-    ];
-    var terminalStates = ['delivered', 'propagated', 'failed', 'cancelled', 'rejected', 'timeout'];
-    var changed = false;
     lxmfConversation.forEach(function(msg) {
         if (data.msg_id && msg.id === data.msg_id) {
+            var shown = function() {
+                return [msg.delivery_progress, msg.delivery_link_id, msg.delivery_representation,
+                    msg.delivery_method, msg.state, msg.copy_sent, msg.delivery_stamping].join('|');
+            };
+            var before = shown();
+            if (data.stamping === 'direct' || data.stamping === 'propagation') msg.delivery_stamping = data.stamping;
+            else delete msg.delivery_stamping;
             if (typeof data.progress === 'number') msg.delivery_progress = data.progress;
             if (data.link_id) msg.delivery_link_id = data.link_id;
             if (data.representation) msg.delivery_representation = data.representation;
             if (data.method) msg.delivery_method = data.method;
-            if (data.step && inFlightSteps.indexOf(data.step) !== -1 && terminalStates.indexOf(msg.state) === -1) {
-                msg.state = data.step;
-            }
-            changed = true;
+            _moveMessageOnItsWay(msg, data.step);
+            // Most progress events repeat what the transcript already shows.
+            if (shown() !== before) changed = true;
         }
     });
     if (changed) {
@@ -5718,315 +7860,311 @@ document.addEventListener('visibilitychange', function() {
 });
 
 RS.listen('contact_added', function(data) {
-    var addedName = data && data.display_name;
-    showToast(addedName ? 'Contact added: ' + addedName : 'Contact added', 'toast-success', 3000);
-    renderContactList();
+    showToast(_contactAddedToast(data), 'toast-success', 3000);
     if (typeof renderStandaloneContactList === 'function') renderStandaloneContactList();
     if (typeof refreshPeersList === 'function') refreshPeersList();
 });
 
-RS.listen('contact_error', function(data) {
-    showToast(data.error || 'Could not update contact', 'toast-error', 4000);
-});
-
-function _aboutClassifyIface(iface) {
-    if (!iface) return null;
-    var s = String(iface).toLowerCase();
-    if (s.indexOf('rnode') >= 0) return 'LoRa';
-    if (s.indexOf('ble_peer') >= 0 || s.indexOf('ble mesh') >= 0 || s.indexOf('bluetooth peer') >= 0) return 'BLE';
-    if (s.indexOf('ble') >= 0) return 'Bluetooth';
-    if (s.indexOf('androidusb') >= 0) return 'USB';
-    if (s.indexOf('serial') >= 0) return 'Serial';
-    if (s.indexOf('udp') >= 0) return 'UDP';
-    if (s.indexOf('tcp') >= 0 || /:\d+$/.test(s)) return 'TCP';
-    if (s.indexOf('i2p') >= 0) return 'I2P';
-    if (s.indexOf('auto') >= 0) return 'Auto';
-    if (s.indexOf('local') >= 0) return 'Local';
-    return iface.charAt(0).toUpperCase() + iface.slice(1);
-}
-
-function _aboutChipColor(status) {
-    if (status === 'reachable' || status === 'direct') return 'green';
-    if (status === 'stale') return 'warning';
-    return 'muted';
-}
-
 function showContactAbout(hash) {
-    var reach = null;
-    var _peers = _lxmfPeers();
-    for (var i = 0; i < _peers.length; i++) {
-        if (_peers[i].hash === hash) { reach = _peers[i]; break; }
-    }
-    var name = _conversationNameInfo(hash, null, false).name;
-    var status = reach ? reach.status : 'unknown';
-    var chipColor = _aboutChipColor(status);
-    var avatarStateClass = (status === 'reachable' || status === 'direct') ? 'online' : (status === 'stale' ? 'stale' : '');
-    var activityLabel = _peerActivityLabel(reach);
+    var reach = _peerInfo(hash);
+    var nameInfo = _conversationNameInfo(hash, null, false);
+    var name = nameInfo.isHash ? '' : nameInfo.name;
+    var contact = _lookupContactRecord(hash);
     var profileStatus = reach && typeof ratspeakProfileStatusText === 'function'
         ? ratspeakProfileStatusText(reach)
         : (reach && ratspeakSupportsFeatures(reach) && reach.profile_status ? reach.profile_status : '');
-    var routeLabel = _peerRouteLabel(reach);
-
-    var hops = (reach && reach.hops !== null && reach.hops !== undefined) ? reach.hops : '\u2014';
-    var pathAge = (reach && reach.in_path && reach.path_age !== null && reach.path_age !== undefined) ? prettyTime(reach.path_age) + ' ago' : '\u2014';
-    var idKnown = reach ? (reach.identity_known ? 'Yes' : 'No') : 'Unknown';
     var msgCount = lxmfConversation ? lxmfConversation.length : 0;
 
-    var ifaceLabel = _aboutClassifyIface(reach ? reach.iface : null);
-    var ifaceLive = !!(reach && reach.iface_is_live);
-
-    var nowSecs = Date.now() / 1000;
-    var firstSeen = (reach && reach.first_seen) ? reach.first_seen : null;
-    var firstSeenText = firstSeen ? (typeof formatLastHeard === 'function' ? formatLastHeard(firstSeen) : prettyTime(nowSecs - firstSeen) + ' ago') : '\u2014';
-    var firstSeenTitle = firstSeen ? new Date(firstSeen * 1000).toLocaleString() : '';
-    var lastHeard = (reach && reach.last_seen) ? reach.last_seen : null;
-    var lastHeardText = typeof formatLastHeard === 'function' ? formatLastHeard(lastHeard) : (lastHeard ? prettyTime(nowSecs - lastHeard) + ' ago' : 'No activity yet');
-    var lastHeardTitle = lastHeard ? new Date(lastHeard * 1000).toLocaleString() : '';
-
-    var viaHash = (reach && reach.in_path) ? reach.via : null;
-    var viaIsRelay = !!(viaHash && viaHash !== hash && reach && (reach.hops == null || reach.hops > 1));
-    var viaShort = viaHash ? (typeof shortHash === 'function' ? shortHash(viaHash, 6, 4) : viaHash.substring(0, 6) + '\u2026' + viaHash.substring(viaHash.length - 4)) : '';
-    var viaInPeerCache = false;
-    if (viaIsRelay) {
-        for (var j = 0; j < _peers.length; j++) {
-            if (_peers[j].hash === viaHash) { viaInPeerCache = true; break; }
-        }
-    }
-
-    var idBadgeClass = (idKnown === 'Yes') ? 'about-id-badge about-id-badge-verified' : 'about-id-badge about-id-badge-unverified';
-    var idBadgeText = (idKnown === 'Yes') ? 'Verified' : 'Unverified';
-
-    var modal = document.getElementById('node-modal');
+    var modal = document.getElementById('contact-about-sheet');
     if (!modal) return;
-    document.getElementById('modal-title').textContent = 'About';
     var body = modal.querySelector('.bottom-sheet-body');
 
-    var html = '';
+    var html = '<div class="about-hero">' +
+        peerAvatarHtml('about-hero-avatar', hash, 56, reach) +
+        peerNameHtml('about-hero-name', escapeHtml(name)) +
+        peerAddressButtonHtml(hash) +
+    '</div>';
 
-    html += '<div class="about-hero">';
-    html += '  <div class="about-hero-avatar ' + avatarStateClass + '">' + identityAvatar(hash, 56) + '</div>';
-    html += '  <div class="about-hero-name">' + escapeHtml(name) + '</div>';
-    html += '  <div class="about-hero-address" title="' + escapeHtml(hash) + '">' + copyableHash(hash, 8) + '</div>';
-    html += '  <span class="' + idBadgeClass + '">' + idBadgeText + '</span>';
-    html += '</div>';
-
-    html += '<div class="about-section-label">Availability</div>';
     html += '<div class="about-section">';
-    html += '  <div class="about-row">';
-    html += '    <span class="about-row-label">Activity</span>';
-    html += '    <span class="about-status-chip about-status-chip-' + chipColor + '">';
-    html += '      <span class="dot ' + (chipColor === 'muted' ? 'gray' : (chipColor === 'warning' ? 'orange' : 'green')) + '"></span>';
-    html += escapeHtml(activityLabel);
-    html += '    </span>';
-    html += '  </div>';
     if (profileStatus) {
-        html += '  <div class="about-row">';
-        html += '    <span class="about-row-label">Status</span>';
-        html += '    <span class="about-row-value">' + escapeHtml(profileStatus) + '</span>';
-        html += '  </div>';
+        html += '<div class="about-row">' +
+            '<span class="about-row-label">Status</span>' +
+            '<span class="about-row-value">' + escapeHtml(profileStatus) + '</span>' +
+        '</div>';
     }
-    html += '  <div class="about-row">';
-    html += '    <span class="about-row-label">Route</span>';
-    html += '    <span class="about-row-value">' + escapeHtml(routeLabel) + '</span>';
-    html += '  </div>';
-    html += '  <div class="about-row about-row-pair">';
-    html += '    <span class="about-pair-cell"><span class="about-row-label">Hops</span><span class="about-row-value">' + hops + '</span></span>';
-    html += '    <span class="about-pair-cell"><span class="about-row-label">Path Age</span><span class="about-row-value">' + escapeHtml(pathAge) + '</span></span>';
-    html += '  </div>';
-    if (ifaceLabel) {
-        html += '  <div class="about-row">';
-        html += '    <span class="about-row-label">Interface</span>';
-        html += '    <span class="about-row-value">' + escapeHtml(ifaceLabel) + (ifaceLive ? '' : ' <span class="about-iface-stale">\u00b7 last known</span>') + '</span>';
-        html += '  </div>';
-    }
-    html += '  <div class="about-row">';
-    html += '    <span class="about-row-label">Via</span>';
-    if (viaIsRelay) {
-        html += '    <a href="#" class="about-via-link" data-via="' + escapeHtml(viaHash) + '" data-known="' + (viaInPeerCache ? '1' : '0') + '">' + escapeHtml(viaShort) + ' \u2192</a>';
-    } else if (reach && reach.in_path) {
-        html += '    <span class="about-row-value about-row-value-muted">Direct</span>';
-    } else {
-        html += '    <span class="about-row-value about-row-value-muted">No current path</span>';
-    }
-    html += '  </div>';
+    html += '<div class="about-row">' +
+        '<span class="about-row-label">Messages</span>' +
+        (msgCount > 0
+            ? '<a href="#" class="about-messages-link">' + msgCount + ' \u00b7 View \u2192</a>'
+            : '<span class="about-row-value about-row-value-muted">0</span>') +
+    '</div>';
     html += '</div>';
 
-    html += '<div class="about-section-label">Activity</div>';
-    html += '<div class="about-section">';
-    html += '  <div class="about-row">';
-    html += '    <span class="about-row-label">Last heard</span>';
-    html += '    <span class="about-row-value"' + (lastHeardTitle ? ' title="' + escapeHtml(lastHeardTitle) + '"' : '') + '>' + escapeHtml(lastHeardText) + '</span>';
-    html += '  </div>';
-    html += '  <div class="about-row">';
-    html += '    <span class="about-row-label">First heard</span>';
-    html += '    <span class="about-row-value"' + (firstSeenTitle ? ' title="' + escapeHtml(firstSeenTitle) + '"' : '') + '>' + escapeHtml(firstSeenText) + '</span>';
-    html += '  </div>';
-    html += '  <div class="about-row">';
-    html += '    <span class="about-row-label">Messages</span>';
-    if (msgCount > 0) {
-        html += '    <a href="#" class="about-messages-link">' + msgCount + ' \u00b7 View \u2192</a>';
-    } else {
-        html += '    <span class="about-row-value about-row-value-muted">0</span>';
-    }
-    html += '  </div>';
-    html += '</div>';
+    html += peerDetailsHtml('about-detail-rows', reach, { trust: contact ? contact.trust : '' });
+    html += peerActionRowsHtml(!!contact || !!(reach && reach.is_contact), typeof blockedPeople !== 'undefined' && blockedPeople.has(hash));
 
     body.innerHTML = html;
-    var overlay = document.getElementById('node-modal-overlay');
-    modal.classList.add('open');
-    if (overlay) overlay.classList.add('active');
+    syncPeerDetails(body);
+    RS.ui.openExistingSheet(modal, document.getElementById('contact-about-overlay'));
 
     // CSP blocks inline onclick — wire here.
-    var viaLink = body.querySelector('.about-via-link');
-    if (viaLink) {
-        viaLink.addEventListener('click', function(ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            var v = viaLink.getAttribute('data-via');
-            if (viaLink.getAttribute('data-known') === '1') {
-                showContactAbout(v);
-            } else {
-                showToast('Relay is not in your peer list', 'toast-warning', 1500);
-            }
-        });
-    }
     var msgLink = body.querySelector('.about-messages-link');
     if (msgLink) {
         msgLink.addEventListener('click', function(ev) {
             ev.preventDefault();
             ev.stopPropagation();
-            if (typeof closeNodeModal === 'function') closeNodeModal();
+            closeContactAbout();
             var msgs = document.getElementById('lxmf-messages');
             if (msgs) msgs.scrollTop = 0;
         });
     }
+    wirePeerActionRows(body, hash, { name: name, before: closeContactAbout });
 }
 
-function openConversationWith(hash) {
+function closeContactAbout() {
+    RS.ui.closeExistingSheet('contact-about-sheet', 'contact-about-overlay');
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    var close = document.getElementById('contact-about-close');
+    if (close) close.addEventListener('click', closeContactAbout);
+    if (typeof initSheetSwipeDismiss === 'function') {
+        initSheetSwipeDismiss('contact-about-sheet', 'contact-about-overlay', closeContactAbout);
+    }
+});
+
+function openConversationWith(hash, options) {
     hash = _canonicalConversationHash(hash);
     if (_ghostConversationHash && _ghostConversationHash !== hash) {
         _removeGhostRow();
     }
     var input = document.getElementById('lxmf-input');
-    if (input && lxmfActiveContact) {
-        if (input.value.trim()) { _lxmfDrafts[lxmfActiveContact] = input.value; }
-        else { delete _lxmfDrafts[lxmfActiveContact]; }
-    }
+    _saveActiveDraft(input);
     if (typeof switchView === 'function') switchView('message');
-    hash = _activateConversation(hash, 'navigation').hash;
-    if (input) { input.value = _lxmfDrafts[hash] || ''; input.style.height = ''; }
-    _loadConversation(hash);
+    var thread = options && options.thread !== undefined
+        ? options.thread
+        : (hash === _canonicalConversationHash(lxmfActiveContact) ? undefined : _latestConversationThread(hash));
+    hash = _activateConversation(hash, 'navigation', thread).hash;
+    _restoreActiveDraft(input);
+    var loaded = _loadConversation(hash);
     _ensureGhostRow(hash);
     var input = document.getElementById('lxmf-input');
-    if (input) input.focus();
+    if (input && (!options || options.focusComposer !== false)) input.focus();
     if (isCompactLayout()) {
         RS.viewStack.push('chat-detail', { meta: { contactHash: hash } });
         history.pushState({ view: 'message', detail: true }, '', '#message');
     }
+    return loaded;
 }
 
-function initFabSpeedDial() {
-    if (!isMobile()) return;
-    var mainFab = document.getElementById('lxmf-send-fab');
-    var dialActions = document.getElementById('fab-dial-actions');
-    if (!mainFab || !dialActions) return;
-
-    var scrim = document.createElement('div');
-    scrim.className = 'fab-dial-scrim';
-    document.body.appendChild(scrim);
-
-    var _dialOpen = false;
-
-    function openDial() {
-        _dialOpen = true;
-        mainFab.classList.add('dial-open');
-        mainFab.setAttribute('aria-expanded', 'true');
-        dialActions.classList.add('open');
-        scrim.classList.add('active');
-    }
-
-    function closeDial() {
-        _dialOpen = false;
-        mainFab.classList.remove('dial-open');
-        mainFab.setAttribute('aria-expanded', 'false');
-        dialActions.classList.remove('open');
-        scrim.classList.remove('active');
-    }
-
-    // Exposed so nav.js can close the dial on view switch.
-    window._closeFabDial = closeDial;
-
-    RS.gestures.bindViewFabClick(mainFab, function(e) {
-        e.stopPropagation();
-        _dialOpen ? closeDial() : openDial();
+// Opens a conversation and flashes one message once its history has loaded.
+function openConversationAtMessage(hash, messageId, timestamp, thread) {
+    hash = _canonicalConversationHash(hash);
+    var options = { focusComposer: false };
+    if (thread !== undefined) options.thread = thread || '';
+    Promise.resolve(openConversationWith(hash, options)).then(function() {
+        setTimeout(function() {
+            if (_canonicalConversationHash(lxmfActiveContact) !== hash) return;
+            var ts = Number(timestamp);
+            var msg = lxmfConversation.find(function(m) { return messageId && m.id === messageId; }) ||
+                lxmfConversation.slice().reverse().find(function(m) {
+                    return ts && Math.abs(Number(m.timestamp) - ts) < 1;
+                });
+            var container = document.getElementById('lxmf-messages');
+            var bubble = msg && _findRenderedMessageBubble(container, msg.id);
+            if (!bubble) return;
+            bubble.scrollIntoView({ behavior: 'smooth', block: isCompactLayout() ? 'nearest' : 'center' });
+            bubble.classList.add('msg-highlight');
+            setTimeout(function() { bubble.classList.remove('msg-highlight'); }, 1500);
+        }, 120);
     });
+}
+window.openConversationAtMessage = openConversationAtMessage;
 
-    scrim.addEventListener('click', closeDial);
+// New message: one sheet that takes a contact's name or a pasted LXMF address.
+var _newMessageSheet = null;
+var LXMF_ADDRESS_HEX = /^[0-9a-f]{32}$/;
 
-    var dialNew = document.getElementById('fab-dial-new');
-    if (dialNew) {
-        dialNew.addEventListener('click', function() {
-            if (typeof haptic === 'function') haptic('selection');
-            closeDial();
-            var btn = document.getElementById('lxmf-send-message-btn');
-            if (btn) btn.click();
-        });
-    }
-
-    var dialContacts = document.getElementById('fab-dial-contacts');
-    if (dialContacts) {
-        dialContacts.addEventListener('click', function() {
-            if (typeof haptic === 'function') haptic('selection');
-            closeDial();
-            openFabContactPicker();
-        });
-    }
+function _newMessageAddress(value) {
+    var hex = String(value || '').replace(/^lxma?:\/\//i, '').replace(/[\s<>:]/g, '').toLowerCase();
+    return LXMF_ADDRESS_HEX.test(hex) ? hex : '';
 }
 
-function openFabContactPicker() {
-    var sheet = document.getElementById('fab-contact-picker-sheet');
-    var overlay = document.getElementById('fab-contact-picker-overlay');
-    var listEl = document.getElementById('fab-contact-picker-list');
-    if (!sheet || !overlay || !listEl) return;
+function _newMessagePersonRow(hash, name, sub) {
+    var presence = _conversationPresence(hash);
+    var nameInfo = name ? { name: name, isHash: false } : _conversationNameInfo(hash, null, false);
+    var title = nameInfo.isHash
+        ? '<span class="msg-title-hash">' + escapeHtml(nameInfo.name) + '</span>'
+        : ratspeakDisplayNameHtml(nameInfo.name, hash);
+    return '<li><button type="button" class="ui-row" data-hash="' + escapeHtml(hash) + '">' +
+        RS.kit.avatar(hash, 'row', presence.tier, presence.heard) +
+        '<span class="ui-row-main"><span class="ui-row-top"><span class="ui-row-title">' + title + '</span></span>' +
+        _personRowSub(hash, nameInfo.isHash, presence.heard, sub) + '</span></button></li>';
+}
 
-    if (!lxmfContacts || lxmfContacts.length === 0) {
-        listEl.innerHTML = '<div class="fab-picker-empty">No contacts yet.<br>Add a contact first to message them here.</div>';
-    } else {
-        var sorted = lxmfContacts.slice().sort(function(a, b) {
-            var na = (a.display_name || '').toLowerCase();
-            var nb = (b.display_name || '').toLowerCase();
-            return na < nb ? -1 : na > nb ? 1 : 0;
-        });
-        var html = '';
-        sorted.forEach(function(c) {
-            var name = c.display_name || 'Anonymous';
-            var avatarHtml = '<span style="width:32px;height:32px;flex-shrink:0;display:flex;">' + identityAvatar(c.hash, 32) + '</span>';
-            html += '<button class="fab-picker-row" type="button" data-hash="' + escapeHtml(c.hash) + '">' +
-                avatarHtml +
-                '<div>' +
-                    '<div class="fab-picker-name">' + ratspeakDisplayNameHtml(name, c) + '</div>' +
-                    '<div class="fab-picker-hash">' + escapeHtml(typeof shortHash === 'function' ? shortHash(c.hash, 8, 4) : c.hash.substring(0, 12) + '…') + '</div>' +
-                '</div>' +
-            '</button>';
-        });
-        listEl.innerHTML = html;
-        listEl.querySelectorAll('.fab-picker-row').forEach(function(row) {
-            row.addEventListener('click', function() {
-                closeFabContactPicker();
-                openConversationWith(this.dataset.hash);
-            });
-        });
+// Under a person's name: their short address; with no name the title is the address, so when they were last heard.
+function _personRowSub(hash, unnamed, heard, sub) {
+    var text = sub || (unnamed ? (heard ? RS.kit.time.lastHeard(heard) : '') : RS.kit.hash.short(hash));
+    if (!text) return '';
+    return '<span class="ui-row-sub"><span class="t' + (sub || unnamed ? '' : ' ui-hash') + '">' + escapeHtml(text) + '</span></span>';
+}
+
+// `opts.recent`: [{ hash, name }] in place of recent conversations; `opts.scan: false` drops Scan a contact card.
+function _newMessageListHtml(query, opts) {
+    opts = opts || {};
+    var q = String(query || '').trim().toLowerCase();
+    var address = _newMessageAddress(query);
+    var matches = function(hash, name) {
+        return !q || String(name || '').toLowerCase().indexOf(q) !== -1 || String(hash || '').indexOf(q.replace(/\s+/g, '')) !== -1;
+    };
+    var html = '';
+    if (!q && opts.scan !== false) {
+        html += '<ul class="ui-list ui-phone-only"><li><button type="button" class="ui-row ui-row--one" data-new-action="scan">' +
+            '<span class="ui-tile">' + RS.kit.icon('qr') + '</span><span class="ui-row-main"><span class="ui-row-top"><span class="ui-row-title">Scan a contact card</span></span></span>' +
+            RS.kit.icon('chevron-right') + '</button></li></ul>';
     }
+    if (address) {
+        // A heard identity hash opens their conversation at their LXMF address.
+        var resolved = typeof resolvedLxmfAddress === 'function' ? resolvedLxmfAddress(address) : null;
+        html += resolved && resolved.fromIdentity
+            ? '<ul class="ui-list" aria-label="LXMF address">' + _newMessagePersonRow(resolved.address, '', 'Their LXMF address, from the identity hash') + '</ul>'
+            : '<ul class="ui-list" aria-label="LXMF address">' + _newMessagePersonRow(address, '', 'LXMF address') + '</ul>';
+    }
+    var recent = (opts.recent || (lxmfConversations || []).slice().sort(function(a, b) {
+        return (b.timestamp || 0) - (a.timestamp || 0);
+    }).map(function(c) {
+        var info = _conversationNameInfo(c.hash, c.display_name, c.is_contact);
+        return { hash: c.hash, name: info.isHash ? '' : info.name };
+    })).filter(function(c) {
+        return matches(c.hash, c.name || _conversationNameInfo(c.hash, null, false).name);
+    }).slice(0, 3);
+    if (recent.length) {
+        html += '<ul class="ui-list" aria-label="Recent"><li class="ui-caption">Recent</li>' + recent.map(function(c) {
+            return _newMessagePersonRow(c.hash, c.name || '');
+        }).join('') + '</ul>';
+    }
+    var contacts = (lxmfContacts || []).filter(function(c) {
+        return c && c.hash && matches(c.hash, c.display_name);
+    }).sort(function(a, b) {
+        return (a.display_name || '').localeCompare(b.display_name || '');
+    });
+    if (contacts.length) {
+        html += '<ul class="ui-list" aria-label="Contacts"><li class="ui-caption">Contacts</li>' + contacts.map(function(c) {
+            return _newMessagePersonRow(c.hash, c.display_name || 'Anonymous');
+        }).join('') + '</ul>';
+    }
+    if (q && !address && !recent.length && !contacts.length) {
+        var partial = /^[0-9a-f\s]+$/i.test(q) && q.replace(/\s+/g, '').length >= 8;
+        html += '<div class="ui-empty"><h3 class="ui-empty-title">No contacts match “' + escapeHtml(query.trim()) + '”</h3>' +
+            '<p class="ui-empty-body">' + (partial ? 'An LXMF address has 32 characters.' : 'Search checks names and addresses, or paste an LXMF address.') + '</p></div>';
+    } else if (!q && !recent.length && !contacts.length) {
+        html += '<div class="ui-empty"><p class="ui-empty-body">' + escapeHtml(opts.emptyHint || 'Paste an LXMF address to message anyone.') + '</p></div>';
+    }
+    return html;
+}
 
-    RS.ui.openExistingSheet(sheet, overlay);
-    overlay.onclick = function() { closeFabContactPicker(); };
-    history.pushState({ view: currentView, fabPicker: true }, '', '#' + currentView);
+function openNewMessageSheet() {
+    openPersonPicker({ title: 'New message', onPick: function(hash) { openConversationWith(hash); } });
+}
+
+// One picker for starting anything with someone: a contact, someone recent, or a pasted LXMF address.
+// `opts`: title, onPick(hash), and _newMessageListHtml's recent, scan, and emptyHint.
+function openPersonPicker(opts) {
+    if (_newMessageSheet) return;
+    var listHtml = function(query) { return _newMessageListHtml(query, opts); };
+    var built = RS.kit.dialog({
+        title: opts.title,
+        className: 'msg-picker',
+        focus: false,
+        sheet: '<div class="msg-picker-search"><div class="ui-search" role="search">' + RS.kit.icon('search') +
+            '<input type="search" placeholder="Name or LXMF address" aria-label="Search contacts, or paste an LXMF address" autocorrect="off" autocapitalize="none" spellcheck="false"></div></div>' +
+            '<div class="msg-picker-list ui-scroll">' + listHtml('') + '</div>',
+        onClose: function() { _newMessageSheet = null; }
+    });
+    _newMessageSheet = built;
+    var input = built.dialog.querySelector('input[type="search"]');
+    var list = built.dialog.querySelector('.msg-picker-list');
+    if (RS.composer && RS.composer.bindTypingPolicy) RS.composer.applyTypingPolicy(input);
+    input.addEventListener('input', function() {
+        list.innerHTML = listHtml(input.value);
+        var typed = _newMessageAddress(input.value);
+        if (typed && typeof resolvedLxmfAddress === 'function' && !resolvedLxmfAddress(typed)) {
+            resolveLxmfAddress(typed).then(function(answer) {
+                if (answer.fromIdentity && _newMessageAddress(input.value) === typed) list.innerHTML = listHtml(input.value);
+            });
+        }
+    });
+    input.addEventListener('keydown', function(e) {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        var first = list.querySelector('.ui-row[data-hash]');
+        if (first) first.click();
+    });
+    list.addEventListener('click', function(e) {
+        var row = e.target.closest && e.target.closest('.ui-row');
+        if (!row) return;
+        built.close();
+        if (row.getAttribute('data-new-action') === 'scan') {
+            if (typeof openContactQrScanner === 'function') openContactQrScanner();
+            return;
+        }
+        opts.onPick(row.getAttribute('data-hash'));
+    });
+    // A phone opens on the list; the keyboard comes with the first tap in the field.
+    if (!isCompactLayout()) _focusMessageControl(input);
+    history.pushState({ view: currentView, newMessage: true }, '', '#' + currentView);
 }
 
 function closeFabContactPicker() {
-    var sheet = document.getElementById('fab-contact-picker-sheet');
-    var overlay = document.getElementById('fab-contact-picker-overlay');
-    if (sheet) RS.ui.closeExistingSheet(sheet, overlay);
+    if (_newMessageSheet) _newMessageSheet.close();
+}
+
+// Compose: New message, and with Paper messages on, Open a paper message.
+function _composeItems() {
+    return [
+        { label: 'New message', icon: 'message-plus', onSelect: openNewMessageSheet },
+        { label: 'Open a paper message', icon: 'qr', onSelect: function() { if (typeof openPaperDecoder === 'function') openPaperDecoder(); } }
+    ];
+}
+
+function _paperMessagesOn() {
+    return document.documentElement.dataset.paperMessages === 'on' && typeof openPaperDecoder === 'function';
+}
+
+function openComposeMenu(trigger) {
+    trigger.setAttribute('aria-haspopup', _paperMessagesOn() ? 'menu' : 'dialog');
+    if (!_paperMessagesOn()) {
+        openNewMessageSheet();
+        return;
+    }
+    RS.kit.menu(trigger, { title: 'New', items: _composeItems() });
+}
+
+// Phone: the floating compose button opens its menu above a scrim, and turns into Close.
+function initComposeFab() {
+    var fab = document.getElementById('lxmf-send-fab');
+    var wrap = document.getElementById('lxmf-fab-dial');
+    if (!fab || !wrap) return;
+    function setOpen(open) {
+        wrap.classList.toggle('is-open', open);
+        fab.setAttribute('aria-expanded', open ? 'true' : 'false');
+        fab.setAttribute('aria-label', open ? 'Close' : 'New message');
+        fab.title = open ? 'Close' : 'New message';
+        fab.innerHTML = RS.kit.icon(open ? 'x' : 'compose');
+    }
+    window._closeFabDial = function() { RS.kit.closeMenu(); };
+    RS.gestures.bindViewFabClick(fab, function(e) {
+        e.stopPropagation();
+        if (!_paperMessagesOn()) {
+            openNewMessageSheet();
+            return;
+        }
+        var handle = RS.kit.menu(fab, {
+            label: 'New', items: _composeItems(), placement: 'top', sheet: false, cls: 'msg-fab-menu',
+            onClose: function() { setOpen(false); }
+        });
+        setOpen(!!handle);
+    });
 }
 
 (function() {
@@ -6068,18 +8206,7 @@ function closeFabContactPicker() {
 (function() {
     var chatArea = document.getElementById('lxmf-chat-area');
     if (!chatArea) return;
-    chatArea.addEventListener('paste', function(e) {
-        var items = e.clipboardData && e.clipboardData.items;
-        if (!items) return;
-        var file = null;
-        for (var i = 0; i < items.length; i++) {
-            if (items[i].kind === 'file') {
-                file = items[i].getAsFile();
-                break;
-            }
-        }
-        if (!file) return;
-        e.preventDefault();
+    function attachPastedFile(file) {
         if (!lxmfActiveContact) { showPreConditionToast('Select a conversation first'); return; }
         // Rename pasted 'image.png' with a timestamp to avoid backend collisions.
         if (typeof File !== 'undefined' && (file.name === 'image.png' || !file.name)) {
@@ -6088,86 +8215,103 @@ function closeFabContactPicker() {
             file = new File([file], 'paste-' + ts + '.' + ext, { type: file.type });
         }
         handleFileSelected({ files: [file], value: '' });
+    }
+
+    chatArea.addEventListener('paste', function(e) {
+        var data = e.clipboardData;
+        var items = data && data.items;
+        if (!items) return;
+        var file = null;
+        for (var i = 0; i < items.length; i++) {
+            if (items[i].kind === 'file') {
+                file = items[i].getAsFile();
+                break;
+            }
+        }
+        if (file) {
+            e.preventDefault();
+            attachPastedFile(file);
+            return;
+        }
+        if (!_rsPastesImagesAsNothing() || data.getData('text/plain')) return;
+        e.preventDefault();
+        _rsReadNativeClipboardImage().then(function(file) {
+            if (file) attachPastedFile(file);
+        }).catch(function() {
+            showToast('Could not paste the image', 'toast-error', 3500);
+        });
     });
 })();
 
-function openChatHeaderDropdown(triggerEl) {
-    if (!lxmfActiveContact) return;
-
-    var chatHeader = document.getElementById('lxmf-chat-header');
-    if (!chatHeader) return;
-
-    var contact = lxmfContacts.find(function(c) { return c.hash === lxmfActiveContact; });
-    var menuTrigger = triggerEl || document.getElementById('chat-header-menu-btn') || chatHeader;
-    var currentName = contact ? contact.display_name : '';
-    var items = [];
-
-    if (lxstVoiceState.available) {
-        var callInOtherConversation = !!(lxstVoiceState.active && !_voiceActiveMatchesContact());
-        items.push({
-            label: callInOtherConversation ? 'Call in Progress' : _voicePrimaryActionLabel(),
-            icon: callInOtherConversation ? _voiceIcon('phone', 18) : _voicePrimaryActionIcon(),
-            danger: _voiceActiveMatchesContact(),
-            disabled: callInOtherConversation,
-            onSelect: function() {
-                _voiceBlockMobileNavigation(280);
-                _voiceRunPrimaryAction(lxmfActiveContact);
-            }
-        });
-    }
-
-    items.push(
-        {
-            label: contact ? 'Rename Contact' : 'Add Contact',
-            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
-            onSelect: function() {
-                rsPrompt({ message: contact ? 'New name:' : 'Contact name:', defaultValue: currentName || '', placeholder: 'Display name' }).then(function(newName) {
-                    if (newName !== null) {
-                        RS.invokeOrToast('add_contact', { args: { hash: lxmfActiveContact, display_name: newName.trim() || null } }, 'Could not rename contact');
-                    }
-                });
-            }
-        },
-        {
-            label: 'About',
-            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
-            onSelect: function() { showContactAbout(lxmfActiveContact); }
-        },
-        {
-            label: 'Copy LXMF Hash',
-            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
-            onSelect: function() {
-                if (!lxmfActiveContact) return;
-                RS.copyText(lxmfActiveContact).then(function(ok) {
-                    if (ok) showCopyConfirmationToast('Hash');
-                    else showToast('Could not copy', 'toast-error', 1500);
-                });
-            }
-        },
-        {
-            label: 'Delete Conversation',
-            danger: true,
-            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
-            onSelect: function() {
-                var name = _conversationNameInfo(lxmfActiveContact, null, false).name;
-                showConversationDeleteDialog(lxmfActiveContact, name);
-            }
-        }
-    );
-
-    if (RS.ui && typeof RS.ui.openActionMenu === 'function') {
-        RS.ui.openActionMenu(menuTrigger, items, { title: 'Conversation' });
-    } else if (typeof actionPopover === 'function') {
-        actionPopover(menuTrigger, items);
-    }
+// The host names an unnamed contact by its address's first 12 characters; the toast names who people see.
+function _contactAddedToast(data) {
+    var hash = data && typeof data.hash === 'string' ? data.hash : '';
+    var given = data && typeof data.display_name === 'string' ? data.display_name.trim() : '';
+    if (given && given !== hash.substring(0, 12)) return 'Contact added: ' + given;
+    var info = hash ? _conversationNameInfo(hash, null, true) : null;
+    return info && !info.isHash && info.name !== 'Anonymous' ? 'Contact added: ' + info.name : 'Contact added';
 }
 
-document.addEventListener('DOMContentLoaded', function() {
-    RS.invoke('api_lxmf_limits').then(function(limits) {
+// Add or rename a contact from the conversation, with the same dialogs as Contacts and Peers.
+function _promptContactName(hash, contact) {
+    if (contact) openRenameContactDialog(hash, contact.display_name || '');
+    else openAddContactDialog({ hash: hash });
+}
+
+function _startGameWith(hash) {
+    if (typeof window.openNewGame === 'function') window.openNewGame({ contactHash: hash });
+}
+
+// The conversation's Options: a menu on desktop, a sheet on a phone.
+function openChatHeaderDropdown(triggerEl) {
+    if (!lxmfActiveContact) return;
+    var hash = lxmfActiveContact;
+    var contact = _lookupContactRecord(hash);
+    var info = _conversationNameInfo(hash, null, false);
+    var first = info.isHash ? '' : String(info.name || '').trim().split(/\s+/)[0];
+    var thread = RS.threads ? RS.threads.current() : null;
+    var items = [];
+    if (isCompactLayout() && typeof window.openNewGame === 'function') {
+        items.push({ label: 'Challenge to a game', icon: 'games', onSelect: function() { _startGameWith(hash); } });
+    }
+    items.push({ label: 'New conversation', icon: 'message-plus', onSelect: function() { if (RS.threads) RS.threads.startNew(); } });
+    if (thread && thread.thread) {
+        items.push({ label: 'Rename conversation', icon: 'tag', onSelect: function() { RS.threads.rename(thread); } });
+    }
+    items.push(
+        { label: contact ? 'Rename contact' : 'Add contact', icon: contact ? 'edit' : 'user-plus', onSelect: function() { _promptContactName(hash, contact); } },
+        { label: first ? 'About ' + first : 'About this person', icon: 'info', onSelect: function() { showContactAbout(hash); } },
+        { label: 'Copy LXMF address', icon: 'copy', onSelect: function() {
+            RS.copyText(hash).then(function(ok) {
+                if (ok) showCopyConfirmationToast('LXMF address');
+                else showToast('Could not copy', 'toast-error', 1500);
+            });
+        } },
+        _conversationMuteItem(hash),
+        { separator: true },
+        { label: 'Delete conversation', icon: 'trash', danger: true, onSelect: function() {
+            // With several conversations this deletes only the open one.
+            if (thread && RS.threads.hasExtra()) {
+                RS.threads.remove(thread);
+                return;
+            }
+            showConversationDeleteDialog(hash, info.name);
+        } }
+    );
+    RS.kit.menu(triggerEl || document.getElementById('chat-header-menu-btn'), { title: info.name, label: 'Conversation options', items: items });
+}
+
+// Each host has its own limits.
+function _loadLxmfLimits() {
+    return RS.invoke('api_lxmf_limits').then(function(limits) {
         if (limits && typeof limits === 'object') {
             Object.assign(lxmfLimits, limits);
         }
     }).catch(function() {});
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    RS.eachHostReady(_loadLxmfLimits);
 
     // CSP blocks inline onchange.
     var fileInput = document.getElementById('lxmf-file-input');
@@ -6188,46 +8332,75 @@ document.addEventListener('DOMContentLoaded', function() {
             if (lxmfActiveContact) _voiceRunPrimaryAction(lxmfActiveContact);
         });
     }
-    ['lxst-call-answer-btn', 'lxst-call-global-answer-btn'].forEach(function(id) {
-        var btn = document.getElementById(id);
-        if (btn) btn.addEventListener('click', _voiceAnswerCall);
+    ['lxst-call-strip', 'lxst-call-global', 'lxst-call-side', 'calls-live'].forEach(function(id) {
+        var surface = document.getElementById(id);
+        if (!surface) return;
+        surface.addEventListener('click', function(e) {
+            var btn = e.target && e.target.closest ? e.target.closest('[data-call-act]') : null;
+            if (!btn && id === 'lxst-call-side' && e.target.closest && e.target.closest('.lxst-call-strip-main')) {
+                if (typeof switchView === 'function') switchView('calls');
+                return;
+            }
+            if (!btn || btn.disabled) return;
+            e.preventDefault();
+            e.stopPropagation();
+            _voiceBlockMobileNavigation(280);
+            _voiceRunCallAction(btn.getAttribute('data-call-act'), btn);
+        });
+        surface.addEventListener('keydown', function(e) {
+            if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.classList && e.target.classList.contains('lxst-call-strip-main') && _voiceIsPhone()) {
+                e.preventDefault();
+                _voiceRestoreCallScreen();
+            }
+        });
+        // A tap near End ends the call only on the narrow strips.
+        if (id === 'lxst-call-strip' || id === 'lxst-call-global') _voiceWireHangupProximity(id);
     });
-    ['lxst-call-reject-btn', 'lxst-call-global-reject-btn'].forEach(function(id) {
-        var btn = document.getElementById(id);
-        if (btn) btn.addEventListener('click', _voiceRejectCall);
-    });
-    ['lxst-call-hangup-btn', 'lxst-call-global-hangup-btn'].forEach(function(id) {
-        var btn = document.getElementById(id);
-        if (btn) btn.addEventListener('click', _voiceHangupCall);
-    });
-    ['lxst-call-mute-btn', 'lxst-call-global-mute-btn'].forEach(function(id) {
-        var btn = document.getElementById(id);
-        if (btn) btn.addEventListener('click', _voiceToggleMute);
-    });
-    ['lxst-call-speaker-btn', 'lxst-call-global-speaker-btn'].forEach(function(id) {
-        var btn = document.getElementById(id);
-        if (btn) btn.addEventListener('click', _voiceToggleSpeaker);
-    });
-    _voiceWireHangupProximity('lxst-call-strip', 'lxst-call-hangup-btn');
-    _voiceWireHangupProximity('lxst-call-global', 'lxst-call-global-hangup-btn');
-    RS.invoke('voice_status').then(function(status) {
-        lxstVoiceState.available = true;
-        lxstVoiceState.running = !!(status && status.running);
-        if (status && typeof status.microphone_muted === 'boolean') {
-            lxstVoiceState.microphoneMuted = status.microphone_muted;
-        }
-        if (status && status.snapshot) {
-            _voiceHandleUpdate(status.snapshot);
-        } else {
+    // iOS: the system call screen answered or ended; the host acts on it and the page follows.
+    RS.listen('ios_call_action', function(data) {
+        if (!data || typeof data !== 'object') return;
+        if (data.action === 'answer' || data.action === 'end') _voiceStopRingtone();
+        if (data.action === 'end') _voiceScreen.localEnd = true;
+        if (data.action === 'answer' && _voiceIncomingIsExact(data.link_id) && lxstVoiceState.incoming.status === 'ringing') {
+            lxstVoiceState.incoming.status = 'answering';
             renderVoiceUi();
         }
-    }).catch(function() {
-        lxstVoiceState.available = false;
+        _voiceRefreshStatus();
+    });
+    // iOS: who rings a call, CallKit or this page, and whether it was answered from CallKit or an alert.
+    RS.listen('ios_call_ring', function(data) {
+        if (!data || typeof data !== 'object' || typeof data.link_id !== 'string') return;
+        _voiceIosRing = data;
+        _voiceApplyIosRing();
         renderVoiceUi();
     });
+    // iOS: an alert's call link, before the host shows the call: A first, ringing and named; null when it went.
+    RS.listen('ios_call_launch', function(data) {
+        if (data && typeof data === 'object') _voiceSeedLaunch(data);
+        else _voiceDropSeed(null);
+    });
+    // iOS: in front the page rings; behind, CallKit does.
+    document.addEventListener('visibilitychange', function() { if (_voiceIsIos()) renderVoiceUi(); });
+    // iOS holds the first paint (the shell's start script) until it knows whether a call link opened it.
+    var releaseBootHold = function() { document.documentElement.classList.remove('rs-boot-hold'); };
+    _voiceReadIosLaunch().then(releaseBootHold, releaseBootHold);
+    // iOS: a headset or Bluetooth device came or went, the route moved (CallKit's speaker button, a
+    // choice here) or its volume did, as the route's owner says; a payload without outputs is read again.
+    RS.listen('call_audio_route_changed', function(data) {
+        if (!data || !Array.isArray(data.outputs) || !_voiceCurrentCall()) return _voiceRefreshOutputs();
+        _voiceOutputsSeq++;
+        _voiceApplyOutputs(_voiceNormalizeOutputs(data));
+    });
+    // iOS: whether the call records; the device tries again while it does not, and says so after.
+    RS.listen('call_microphone_changed', function(data) {
+        var active = lxstVoiceState.active;
+        lxstVoiceState.deviceMicrophone = { link: active ? active.link_id : null, available: !(data && data.available === false) };
+        renderVoiceUi();
+    });
+    _voiceWatchHost();
 
     var msgContainer = document.getElementById('lxmf-messages');
-    if (msgContainer) _wireLxmfMessageScroll(msgContainer);
+    if (msgContainer) RS.chatScroll.wire(msgContainer);
     if (msgContainer && typeof isMobile === 'function' && isMobile()) {
         msgContainer.addEventListener('touchstart', function(e) {
             if (e.defaultPrevented) return;
@@ -6235,9 +8408,9 @@ document.addEventListener('DOMContentLoaded', function() {
             // Don't blur for taps on the compose bar or interactive controls — only
             // for taps on message body / list whitespace.
             if (t && t.closest && (
-                t.closest('.lxmf-compose') ||
+                t.closest('.cmp') ||
                 t.closest('button, a, input, textarea, select, [role="button"], [role="menuitem"]') ||
-                (t.closest('.lxmf-msg') && _shouldPreserveLxmfComposerKeyboard())
+                (t.closest('.msg-bubble') && _shouldPreserveLxmfComposerKeyboard())
             )) return;
             var active = document.activeElement;
             if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
@@ -6245,20 +8418,6 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         }, { passive: true });
     }
-
-    var addBtn = document.getElementById('add-contact-btn');
-    if (addBtn) addBtn.addEventListener('click', function() {
-        addLxmfContact();
-        var form = document.getElementById('add-contact-form');
-        if (form) form.style.display = 'none';
-    });
-
-    ['lxmf-add-hash', 'lxmf-add-name'].forEach(function(id) {
-        var el = document.getElementById(id);
-        if (el) el.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter') { e.preventDefault(); addLxmfContact(); }
-        });
-    });
 
     var sendBtn = document.getElementById('send-msg-btn');
 
@@ -6283,38 +8442,24 @@ document.addEventListener('DOMContentLoaded', function() {
         picker.open();
     }
 
-    var ICON_EMOJI = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>';
-    var ICON_FILE = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
-    var ICON_CAMERA = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
-    var ICON_VIDEO = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>';
-    var ICON_PHOTOS = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
-    var ICON_CONTACTS = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
-    var ICON_NEW = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-    var ICON_SEND_OPPORTUNISTIC = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>';
-    var ICON_SEND_DIRECT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><path d="M8 19V5"/><path d="m4 9 4-4 4 4"/><path d="M16 5v14"/><path d="m12 15 4 4 4-4"/></svg>';
-    var ICON_RELAY = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>';
-
+    // Hold Send: choose how this one message goes. A tap always sends Automatic.
     function openSendMethodPopover() {
-        if (!sendBtn || typeof actionPopover !== 'function' || !lxmfActiveContact) return;
-        var hasRelay = false;
-        if (typeof propagationStatus !== 'undefined' && propagationStatus.mode !== 'off') {
-            hasRelay = propagationStatus.mode === 'auto'
-                ? !!propagationStatus.auto_active_node
-                : !!propagationStatus.propagation_node;
-        }
+        if (!sendBtn || !lxmfActiveContact) return;
+        var hasRelay = _offlineInboxAvailable();
         var input = document.getElementById('lxmf-input');
         var wasFocused = !!(input && document.activeElement === input);
-        actionPopover(sendBtn, [
-            { label: 'Opportunistic', icon: ICON_SEND_OPPORTUNISTIC, onSelect: function() { sendLxmfMessage('opportunistic'); } },
-            { label: 'Direct', icon: ICON_SEND_DIRECT, onSelect: function() { sendLxmfMessage('direct'); } },
-            { label: 'Offline Inbox', icon: ICON_RELAY, disabled: !hasRelay, onSelect: function() { sendLxmfMessage('propagated'); } },
-        ], {
-            onClose: function() {
-                if (wasFocused && input && document.activeElement !== input) {
-                    _focusLxmfComposerInput(input);
-                }
-            }
-        });
+        var hasText = !!(input && input.value.trim());
+        RS.kit.menu(sendBtn, { title: 'Send by', caption: 'Send this message by', hints: true, placement: 'top', keepFocus: wasFocused, items: [
+            { label: 'Opportunistic', icon: 'opportunistic', hint: 'Single packets. Best for short text.', onSelect: function() { sendLxmfMessage('opportunistic'); } },
+            { label: 'Direct', icon: 'direct', hint: 'Opens a link first. Best for long text and files.', onSelect: function() { sendLxmfMessage('direct'); } },
+            { label: 'Offline Inbox', icon: 'envelope', disabled: !hasRelay,
+                hint: hasRelay ? 'Held in an Offline Inbox until they collect it.' : 'Turn on Offline Inbox in Settings to use it.',
+                onSelect: function() { sendLxmfMessage('propagated'); } },
+            { separator: true },
+            { label: 'Paper', icon: 'qr', hint: 'A QR code or link you hand over yourself.', disabled: !hasText, onSelect: sendLxmfPaperMessage },
+        ], onClose: function() {
+            if (wasFocused && input && document.activeElement !== input) _focusLxmfComposerInput(input);
+        } });
     }
 
     if (sendBtn) {
@@ -6333,8 +8478,7 @@ document.addEventListener('DOMContentLoaded', function() {
         var didDrift = false;
         var startX = 0, startY = 0;
         var suppressClick = false;
-        var moveCancelPx = (RS.gestures && RS.gestures.LONG_PRESS_MOVE_CANCEL_PX) || 20;
-        var moveCancelSq = moveCancelPx * moveCancelPx;
+        var moveCancelSq = RS.gestures.TAP_SLOP_PX * RS.gestures.TAP_SLOP_PX;
         var holdMs = (RS.gestures && RS.gestures.LONG_PRESS_SEND_MS) || 500;
 
         function _startHold() {
@@ -6427,101 +8571,62 @@ document.addEventListener('DOMContentLoaded', function() {
     if (attachBtn) {
         attachBtn.addEventListener('click', function(e) {
             e.stopPropagation();
-            // iOS gets the native action sheet for bare <input type="file">.
-            // Android adds a Camera/Photos/File popover (WebChromeClient lacks camera).
-            // Desktop adds an Emoji entry since the OS keyboard doesn't help there.
-            if (typeof actionPopover !== 'function') {
-                triggerFileAttachment();
-                return;
-            }
+            // iOS gets the native action sheet for a bare <input type="file">.
+            // Android adds Camera, Video, Photos, and File (WebChromeClient lacks a camera).
+            // Desktop adds Emoji, since the OS keyboard doesn't help there.
             if (isIOS()) {
                 triggerFileAttachment();
                 return;
             }
-            if (isMobile()) {
-                actionPopover(attachBtn, [
-                    { label: 'Camera', icon: ICON_CAMERA, onSelect: triggerCameraAttachment },
-                    { label: 'Video', icon: ICON_VIDEO, onSelect: triggerVideoAttachment },
-                    { label: 'Photos', icon: ICON_PHOTOS, onSelect: triggerPhotosAttachment },
-                    { label: 'File', icon: ICON_FILE, onSelect: triggerFileAttachment },
-                ]);
-                return;
-            }
-            actionPopover(attachBtn, [
-                { label: 'Emoji', icon: ICON_EMOJI, onSelect: openComposeEmojiPicker },
-                { label: 'File / Image', icon: ICON_FILE, onSelect: triggerFileAttachment },
-            ]);
-        });
-    }
-
-    function promptNewConversationHash() {
-        rsPrompt({ title: 'New Conversation', message: 'Enter identity hash:', placeholder: '16+ hex characters' }).then(function(hash) {
-            if (hash === null) return;
-            hash = hash.trim();
-            if (hash.length >= 16 && /^[0-9a-fA-F]+$/.test(hash)) {
-                openConversationWith(hash);
-            } else {
-                showPreConditionToast('Enter a valid identity hash (at least 16 hex chars)');
-            }
-        });
-    }
-
-    // Mobile FAB speed-dial calls .click() here for direct hash-prompt;
-    // desktop gets a Contacts/New popover instead.
-    var sendMsgBtn = document.getElementById('lxmf-send-message-btn');
-    if (sendMsgBtn) {
-        sendMsgBtn.addEventListener('click', function(e) {
-            if (isMobile() || typeof actionPopover !== 'function') {
-                promptNewConversationHash();
-                return;
-            }
-            e.stopPropagation();
-            actionPopover(sendMsgBtn, [
-                { label: 'Contacts', icon: ICON_CONTACTS, onSelect: function() {
-                    if (typeof openFabContactPicker === 'function') openFabContactPicker();
-                } },
-                { label: 'New',      icon: ICON_NEW,      onSelect: promptNewConversationHash }
-            ]);
-        });
-    }
-
-    initFabSpeedDial();
-
-    var addContactTabBtn = document.getElementById('lxmf-add-contact-btn');
-    if (addContactTabBtn) {
-        addContactTabBtn.addEventListener('click', function() {
-            var form = document.getElementById('add-contact-form');
-            if (form) {
-                var visible = form.style.display !== 'none';
-                form.style.display = visible ? 'none' : 'flex';
-                if (!visible) {
-                    var hashInput = document.getElementById('lxmf-add-hash');
-                    if (hashInput && !isMobile()) hashInput.focus();
-                }
-            }
-        });
-    }
-
-    var chatAddBtn = document.getElementById('lxmf-chat-add-contact-btn');
-    if (chatAddBtn) {
-        chatAddBtn.addEventListener('click', function(e) {
-            e.stopPropagation();
-            if (!lxmfActiveContact) return;
-            rsPrompt({ message: 'Contact name (optional):', placeholder: 'Display name' }).then(function(name) {
-                if (name === null) return;
-                RS.invokeOrToast('add_contact', { args: { hash: lxmfActiveContact, display_name: name.trim() || null } }, 'Could not save contact');
+            var input = document.getElementById('lxmf-input');
+            var items = isAndroid() ? [
+                { label: 'Camera', icon: 'camera', onSelect: triggerCameraAttachment },
+                { label: 'Video', icon: 'video', onSelect: triggerVideoAttachment },
+                { label: 'Photos', icon: 'image', onSelect: triggerPhotosAttachment },
+                { label: 'File', icon: 'file', onSelect: triggerFileAttachment },
+            ] : [
+                { label: 'Emoji', icon: 'smile', onSelect: openComposeEmojiPicker },
+                { label: 'File or image', icon: 'file', onSelect: triggerFileAttachment },
+            ];
+            RS.kit.menu(attachBtn, {
+                title: 'Attach', items: items, align: 'start', placement: 'top',
+                keepFocus: !!(input && document.activeElement === input)
             });
         });
     }
 
+    var sendMsgBtn = document.getElementById('lxmf-send-message-btn');
+    if (sendMsgBtn) {
+        sendMsgBtn.addEventListener('click', function(e) {
+            e.stopPropagation();
+            openComposeMenu(sendMsgBtn);
+        });
+    }
+
+    initComposeFab();
+
     // Mobile: Enter always inserts newline (avoid OSK return-key accidental sends).
     // Desktop: Enter sends, Shift+Enter inserts newline.
+    var titleField = _lxmfTitleField();
+    if (titleField) {
+        titleField.addEventListener('keydown', function(e) {
+            if (e.key !== 'Enter' || e.isComposing) return;
+            e.preventDefault();
+            _focusLxmfComposerInput(document.getElementById('lxmf-input'));
+        });
+    }
     var textarea = document.getElementById('lxmf-input');
     if (textarea) {
         RS.composer.bindTypingPolicy(textarea);
         textarea.removeAttribute('maxlength');
         textarea.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isMobile()) {
+            var wrap = _composerFormatMarker(e);
+            if (wrap) {
+                e.preventDefault();
+                RS.markdown.toggleWrap(this, wrap);
+                return;
+            }
+            if (RS.composer.shouldSendOnEnter(e)) {
                 e.preventDefault();
                 sendLxmfMessage('auto');
             }
@@ -6532,43 +8637,16 @@ document.addEventListener('DOMContentLoaded', function() {
                 var byteLen = _utf8ByteLength(this.value);
                 var efficientBytes = lxmfLimits.efficient_resource_bytes || 1048575;
                 var maxBytes = lxmfLimits.max_message_bytes || 134217727;
+                counter.hidden = byteLen <= efficientBytes;
                 if (byteLen > efficientBytes) {
-                    counter.style.display = '';
                     counter.textContent = prettySize(byteLen) + ' / ' + prettySize(maxBytes);
-                    counter.className = 'lxmf-char-count' +
-                        (byteLen > maxBytes ? ' char-limit' : ' char-warn');
-                } else {
-                    counter.style.display = 'none';
+                    counter.classList.toggle('is-over', byteLen > maxBytes);
                 }
             }
-        });
-    }
-
-    var trigger = document.getElementById('add-contact-trigger');
-    if (trigger) {
-        trigger.addEventListener('click', function() {
-            var form = document.getElementById('add-contact-form');
-            if (form) {
-                var visible = form.style.display !== 'none';
-                form.style.display = visible ? 'none' : 'flex';
-                if (!visible) {
-                    var hashInput = document.getElementById('lxmf-add-hash');
-                    if (hashInput && !isMobile()) hashInput.focus();
-                }
-            }
-        });
-    }
-
-    var cancelBtn = document.getElementById('add-contact-cancel');
-    if (cancelBtn) {
-        cancelBtn.addEventListener('click', function() {
-            var form = document.getElementById('add-contact-form');
-            if (form) form.style.display = 'none';
         });
     }
 
     var chatHeaderMenuBtn = document.getElementById('chat-header-menu-btn');
-    var chatHeader = document.getElementById('lxmf-chat-header');
     if (chatHeaderMenuBtn) {
         chatHeaderMenuBtn.addEventListener('click', function(e) {
             e.stopPropagation();
@@ -6576,19 +8654,20 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
-    // Identity area is tappable, not just the kebab.
-    var contactAvatar = document.getElementById('lxmf-contact-avatar');
-    if (contactAvatar) {
-        contactAvatar.addEventListener('click', function(e) {
+    // The whole identity is one button for details.
+    var chatWho = document.getElementById('lxmf-chat-who');
+    if (chatWho) {
+        chatWho.addEventListener('click', function(e) {
             e.stopPropagation();
-            openChatHeaderDropdown(e.currentTarget);
+            if (lxmfActiveContact) showContactAbout(lxmfActiveContact);
         });
     }
-    var headerInfo = chatHeader ? chatHeader.querySelector('.lxmf-chat-header-info') : null;
-    if (headerInfo) {
-        headerInfo.addEventListener('click', function(e) {
-            e.stopPropagation();
-            openChatHeaderDropdown(e.currentTarget);
+
+    var gameBtn = document.getElementById('game-challenge-btn');
+    if (gameBtn) {
+        gameBtn.hidden = typeof window.openNewGame !== 'function';
+        gameBtn.addEventListener('click', function() {
+            if (lxmfActiveContact) _startGameWith(lxmfActiveContact);
         });
     }
 
@@ -6600,48 +8679,19 @@ document.addEventListener('DOMContentLoaded', function() {
     if (lxmfBackBtn) {
         lxmfBackBtn.addEventListener('click', function(e) {
             e.stopPropagation();
-            RS.viewStack.pop();
+            if (_clearMessageSelection()) return;
+            RS.viewStack.back();
         });
     }
 
-    (function initChatSwipeBack() {
-        var chatArea = document.getElementById('lxmf-chat-area');
-        if (!chatArea) return;
-        RS.gestures.attachSwipe(chatArea, {
-            direction: 'right',
-            edgeZone: RS.gestures.EDGE_ZONE_PX,
-            distanceThreshold: RS.gestures.SWIPE_DISTANCE_DRILLBACK_PX,
-            hapticAt: { commit: 'selection' },
-            onProgress: function(dx) {
-                if (dx <= 0) return;
-                chatArea.style.transition = 'none';
-                chatArea.style.transform = 'translateX(' + dx + 'px)';
-                chatArea.style.opacity = Math.max(0.3, 1 - dx / chatArea.offsetWidth);
-            },
-            onCommit: function() {
-                chatArea.style.transition = 'transform 0.25s ease, opacity 0.25s ease';
-                chatArea.style.transform = 'translateX(100%)';
-                chatArea.style.opacity = '0';
-                setTimeout(function() {
-                    chatArea.style.transition = '';
-                    chatArea.style.transform = '';
-                    chatArea.style.opacity = '';
-                    RS.viewStack.pop();
-                }, 250);
-            },
-            onCancel: function() {
-                chatArea.style.transition = 'transform 0.25s ease, opacity 0.25s ease';
-                chatArea.style.transform = '';
-                chatArea.style.opacity = '';
-            }
-        });
-    })();
+    var selectDeleteBtn = document.getElementById('lxmf-select-delete-btn');
+    if (selectDeleteBtn) selectDeleteBtn.addEventListener('click', _deleteSelectedMessages);
+    var selectCancelBtn = document.getElementById('lxmf-select-cancel-btn');
+    if (selectCancelBtn) selectCancelBtn.addEventListener('click', _clearMessageSelection);
 });
 
-RS.listen('contact_identity_status', function(data) {
-    contactIdentityStatus = data;
-    renderContactList();
-    if (typeof renderStandaloneContactList === 'function') renderStandaloneContactList();
+RS.listen('conversation_muted', function(data) {
+    if (data && data.hash && _conversationIsMuted(data.hash) !== !!data.muted) _setConversationMutedLocally(data.hash, !!data.muted);
 });
 
 RS.listen('unread_total', function(data) {
@@ -6652,11 +8702,11 @@ RS.listen('unread_total', function(data) {
 
 function showConversationDeleteDialog(hash, name) {
     rsChoice({
-        title: 'Delete Conversation',
+        title: 'Delete conversation',
         message: 'Delete conversation with "' + name + '"?',
         choices: [
-            { label: 'Remove from List', value: 'hide', hint: 'Reappears if they message again.' },
-            { label: 'Delete All Messages', value: 'delete', danger: true, hint: 'Permanently removes all messages.' }
+            { label: 'Remove from list', value: 'hide', hint: 'Reappears if they message again.' },
+            { label: 'Delete all messages', value: 'delete', danger: true, hint: 'Permanently removes all messages.' }
         ],
         cancelText: false
     }).then(function(choice) {
@@ -6672,7 +8722,7 @@ function showConversationDeleteDialog(hash, name) {
 RS.listen('conversation_hidden', function(data) {
     if (!data.ok) return;
     var hash = _canonicalConversationHash(data.hash);
-    cacheDel(hash);
+    _cacheDelContact(hash);
     if (_canonicalConversationHash(lxmfActiveContact) === hash) {
         _activateConversation(null, 'conversation_hidden');
         lxmfConversation = [];
@@ -6685,7 +8735,24 @@ RS.listen('conversation_hidden', function(data) {
 RS.listen('conversation_deleted', function(data) {
     if (!data.ok) return;
     var hash = _canonicalConversationHash(data.hash);
-    cacheDel(hash);
+    if (typeof data.thread === 'string') {
+        // One conversation went; the contact and its others stay.
+        var thread = _canonicalConversationThread(data.thread);
+        cacheDel(_conversationKey(hash, thread));
+        if (_canonicalConversationHash(lxmfActiveContact) === hash) {
+            if (thread && thread === lxmfActiveThread) {
+                switchConversationThread('');
+            } else if (thread === lxmfActiveThread) {
+                lxmfConversation = [];
+                _loadConversation(hash);
+            } else {
+                _refreshActiveConversationThreads();
+            }
+        }
+        loadConversations();
+        return;
+    }
+    _cacheDelContact(hash);
     if (_canonicalConversationHash(lxmfActiveContact) === hash) {
         _activateConversation(null, 'conversation_deleted');
         lxmfConversation = [];
@@ -6697,73 +8764,30 @@ RS.listen('conversation_deleted', function(data) {
 
 // 30s re-check so identity/path changes surface without a page reload.
 setInterval(function() {
-    var view = document.getElementById('view-message');
-    if (view && view.style.display !== 'none' && lxmfContacts.length > 0) {
+    if (document.hidden || !isViewActive('message')) return;
+    if (lxmfContacts.length > 0) {
         RS.invoke('check_contact_status').catch(function() {});
     }
 }, 30000);
 
-function _imageActionIcon(name) {
-    var icons = {
-        close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>',
-        copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
-        save: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'
-    };
-    return icons[name] || '';
+
+function _imageStoredName(img) {
+    if (!img) return null;
+    var btn = img.closest && img.closest('.msg-image-btn');
+    return img.getAttribute('data-stored-name') || (btn && btn.getAttribute('data-stored-name')) || null;
 }
 
-function _filenameWithImageExtension(filename, mime) {
-    var name = (filename || 'image').trim() || 'image';
-    if (/\.[A-Za-z0-9]{1,8}$/.test(name)) return name;
-    var ext = ({
-        'image/jpeg': 'jpg',
-        'image/jpg': 'jpg',
-        'image/png': 'png',
-        'image/gif': 'gif',
-        'image/webp': 'webp',
-        'image/heic': 'heic',
-        'image/heif': 'heif',
-        'image/bmp': 'bmp'
-    })[(mime || '').toLowerCase()] || 'png';
-    return name + '.' + ext;
-}
-
-function _fileFromDataUrl(src, filename, mime) {
-    var match = /^data:([^;,]+);base64,(.*)$/i.exec(src || '');
-    if (!match) return null;
-    var resolvedMime = mime || match[1] || 'image/png';
-    var resolvedName = _filenameWithImageExtension(filename, resolvedMime);
-    var raw = atob(match[2]);
-    var bytes = new Uint8Array(raw.length);
-    for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    var blob = new Blob([bytes], { type: resolvedMime });
-    return {
-        url: URL.createObjectURL(blob),
-        blob: blob,
-        size: blob.size,
-        filename: resolvedName,
-        mime: resolvedMime,
-        data_base64: match[2]
-    };
-}
-
+// The host's stored photo, never the preview a send shows until the host has it.
 function _fileFromImageElement(img) {
     if (!img) return Promise.reject(new Error('No image selected'));
-    var stored = img.getAttribute('data-stored-name') ||
-        (img.closest('.lxmf-image-button') && img.closest('.lxmf-image-button').getAttribute('data-stored-name'));
-    if (stored) {
-        var cached = _getImageDownloadFile(stored);
-        if (cached) return Promise.resolve(cached);
-        return RS.fileDownload(stored).then(function(file) {
-            _rememberImageBlobUrl(stored, file.url, file);
-            return file;
-        });
-    }
-    var filename = img.getAttribute('data-filename') || 'image';
-    var mime = img.getAttribute('data-mime') || '';
-    var file = _fileFromDataUrl(img.src, filename, mime);
-    if (file) return Promise.resolve(file);
-    return Promise.reject(new Error('Image data is not ready yet'));
+    var stored = _imageStoredName(img);
+    if (!stored) return Promise.reject(new Error('The photo is not ready yet'));
+    var cached = _getImageDownloadFile(stored);
+    if (cached) return Promise.resolve(cached);
+    return RS.fileDownload(stored).then(function(file) {
+        _rememberImageBlobUrl(stored, file.url, file);
+        return _getImageDownloadFile(stored) || file;
+    });
 }
 
 function _blobFromDownloadedFile(file) {
@@ -6810,12 +8834,15 @@ function _ensureImageViewer() {
     viewer.innerHTML =
         '<div class="image-viewer-backdrop" data-image-viewer-close></div>' +
         '<div class="image-viewer-toolbar">' +
-            '<button type="button" class="image-viewer-btn" id="image-viewer-close" title="Close" aria-label="Close">' + _imageActionIcon('close') + '</button>' +
-            '<button type="button" class="image-viewer-btn" id="image-viewer-copy" title="Copy image" aria-label="Copy image">' + _imageActionIcon('copy') + '</button>' +
-            '<button type="button" class="image-viewer-btn" id="image-viewer-save" title="Save image" aria-label="Save image">' + _imageActionIcon('save') + '</button>' +
+            '<button type="button" class="ui-icon-btn ui-icon-btn--media" id="image-viewer-copy" title="Copy image" aria-label="Copy image">' + RS.kit.icon('copy') + '</button>' +
+            '<button type="button" class="ui-icon-btn ui-icon-btn--media" id="image-viewer-save" title="Save image" aria-label="Save image">' + RS.kit.icon('download') + '</button>' +
+            '<button type="button" class="ui-icon-btn ui-icon-btn--media" id="image-viewer-close" title="Close" aria-label="Close">' + RS.kit.icon('x') + '</button>' +
         '</div>' +
         '<div class="image-viewer-stage">' +
             '<img id="image-viewer-img" class="image-viewer-img" alt="">' +
+            '<span class="ui-spin image-viewer-spin" aria-hidden="true"></span>' +
+            '<div class="image-viewer-failed" role="status" hidden><p>Photo didn’t load</p>' +
+                '<button type="button" class="ui-btn" data-image-viewer-retry>' + RS.kit.icon('refresh') + 'Try again</button></div>' +
         '</div>';
     document.body.appendChild(viewer);
 
@@ -6823,6 +8850,15 @@ function _ensureImageViewer() {
     var stage = viewer.querySelector('.image-viewer-stage');
     var viewerImg = viewer.querySelector('#image-viewer-img');
     viewer.querySelector('[data-image-viewer-close]').addEventListener('click', close);
+    viewer.querySelector('[data-image-viewer-retry]').addEventListener('click', function(e) {
+        e.stopPropagation();
+        if (viewer._sourceImage) _showImageViewerPhoto(viewer, viewer._sourceImage);
+    });
+    viewerImg.addEventListener('error', function() {
+        if (viewer.classList.contains('open') && viewerImg.getAttribute('src') && !viewer.classList.contains('is-loading')) {
+            _showImageViewerFailed(viewer);
+        }
+    });
     viewer.querySelector('#image-viewer-close').addEventListener('click', close);
     stage.addEventListener('click', function(e) {
         if (e.target === stage) closeImageViewer();
@@ -6849,8 +8885,7 @@ function _ensureImageViewer() {
     viewer.querySelector('#image-viewer-save').addEventListener('click', function(e) {
         e.stopPropagation();
         var source = viewer._sourceImage;
-        var stored = source && (source.getAttribute('data-stored-name') ||
-            (source.closest('.lxmf-image-button') && source.closest('.lxmf-image-button').getAttribute('data-stored-name')));
+        var stored = _imageStoredName(source);
         if (stored) {
             RS.saveFile(stored, { preferPhotos: true }).then(function(saved) {
                 if (saved !== false) showToast('Saved', 'toast-success', 2500);
@@ -6966,15 +9001,65 @@ function _wireImageViewerSwipeDismiss(viewer, stage, img) {
     });
 }
 
+// The app UI never pinch-zooms; only the expanded image viewer may. Restoring
+// maximum-scale=1 on close also snaps any viewer zoom back to 1.
+function _setPageZoomAllowed(allowed) {
+    document.documentElement.classList.toggle('page-zoom-allowed', !!allowed);
+    var meta = document.querySelector('meta[name="viewport"]');
+    if (!meta) return;
+    var content = meta.getAttribute('content') || '';
+    var zoom = allowed ? 'maximum-scale=5.0, user-scalable=yes' : 'maximum-scale=1.0, user-scalable=no';
+    meta.setAttribute('content', content.replace(/maximum-scale=[^,]*,\s*user-scalable=[^,]*/, zoom));
+}
+
+// The viewer shows the host's stored photo, read through its cache or the host,
+// never a URL the bubble happens to hold; a failure says so with Try again.
+function _showImageViewerPhoto(viewer, img) {
+    var viewerImg = viewer.querySelector('#image-viewer-img');
+    var token = viewer._photoToken = (viewer._photoToken || 0) + 1;
+    var stored = _imageStoredName(img);
+    viewer.classList.remove('is-failed');
+    viewer.querySelector('.image-viewer-failed').hidden = true;
+    viewerImg.alt = img.getAttribute('data-filename') || 'Photo';
+    var cached = stored && _getImageBlobUrl(stored);
+    if (!stored || cached) {
+        viewer.classList.remove('is-loading');
+        viewerImg.src = cached || img.getAttribute('src');
+        return;
+    }
+    // The send's preview holds the place while the photo loads.
+    viewer.classList.add('is-loading');
+    var preview = img.getAttribute('src') || '';
+    if (/^data:/.test(preview)) viewerImg.src = preview;
+    else viewerImg.removeAttribute('src');
+    // The bubble's own load path: the same safety checks, cache and single request.
+    _imageHydrationPromise(stored).then(function(file) {
+        if (viewer._photoToken !== token) return;
+        viewer.classList.remove('is-loading');
+        viewerImg.src = file.url;
+    }).catch(function() {
+        if (viewer._photoToken !== token) return;
+        _showImageViewerFailed(viewer);
+    });
+}
+
+function _showImageViewerFailed(viewer) {
+    var viewerImg = viewer.querySelector('#image-viewer-img');
+    viewer.classList.remove('is-loading');
+    viewer.classList.add('is-failed');
+    viewerImg.removeAttribute('src');
+    viewer.querySelector('.image-viewer-failed').hidden = false;
+}
+
 function openImageViewer(img) {
-    if (!img || !img.src) return;
+    if (!img || img.closest('.msg-image.is-failed')) return;
+    if (!_imageStoredName(img) && !img.getAttribute('src')) return;
     var viewer = _ensureImageViewer();
     _syncImageViewerActions(viewer);
     var viewerImg = viewer.querySelector('#image-viewer-img');
     var stage = viewer.querySelector('.image-viewer-stage');
     viewer._sourceImage = img;
-    viewerImg.src = img.src;
-    viewerImg.alt = img.getAttribute('data-filename') || 'Image';
+    _showImageViewerPhoto(viewer, img);
     viewer.classList.remove('is-zoomed');
     viewerImg.classList.remove('is-zoomed');
     viewerImg.classList.remove('is-dragging', 'is-settling');
@@ -6987,6 +9072,7 @@ function openImageViewer(img) {
     viewer.offsetHeight;
     viewer.classList.add('open');
     document.body.classList.add('image-viewer-open');
+    _setPageZoomAllowed(true);
 }
 
 function closeImageViewer() {
@@ -6995,9 +9081,12 @@ function closeImageViewer() {
     viewer.classList.remove('open');
     viewer.classList.remove('is-zoomed');
     document.body.classList.remove('image-viewer-open');
+    _setPageZoomAllowed(false);
     setTimeout(function() {
         if (!viewer.classList.contains('open')) {
             viewer.setAttribute('hidden', '');
+            viewer._photoToken = (viewer._photoToken || 0) + 1;
+            viewer.classList.remove('is-loading', 'is-failed');
             var img = viewer.querySelector('#image-viewer-img');
             if (img) {
                 img.removeAttribute('src');

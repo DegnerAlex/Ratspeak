@@ -16,7 +16,7 @@ import androidx.webkit.WebViewFeature
 import kotlin.collections.Map
 
 @SuppressLint("RestrictedApi")
-class RustWebView(context: Context, val initScripts: Array<String>, val id: String): WebView(context) {
+class RustWebView(context: Context, val initScripts: Array<String>, val id: String, val callbackKey: String): WebView(context) {
     val isDocumentStartScriptEnabled: Boolean
 
     init {
@@ -52,27 +52,28 @@ class RustWebView(context: Context, val initScripts: Array<String>, val id: Stri
     }
 
     override fun loadUrl(url: String) {
-        if (!Rust.shouldOverride(id, url)) {
+        if (!Rust.shouldOverride(callbackKey, url)) {
             super.loadUrl(url);
         }
     }
 
     override fun loadUrl(url: String, additionalHttpHeaders: Map<String, String>) {
-        if (!Rust.shouldOverride(id, url)) {
+        if (!Rust.shouldOverride(callbackKey, url)) {
             super.loadUrl(url, additionalHttpHeaders);
         }
     }
 
     fun loadHTMLMainThread(html: String) {
         post {
-          super.loadData(html, "text/html", null)
+          // A null base URL gives about:blank, which IPC accepts as a request URI.
+          super.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
         }
     }
 
     fun evalScript(id: Int, script: String) {
         post {
             super.evaluateJavascript(script) { result ->
-                Rust.onEval(this.id, id, result)
+                Rust.onEval(callbackKey, id, result)
             }
         }
     }

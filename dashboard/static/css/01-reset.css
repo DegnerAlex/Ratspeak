@@ -5,6 +5,12 @@ html, body {
     overflow: hidden;
 }
 
+/* No page pinch or double-tap zoom; the expanded image viewer re-enables pinch. */
+html:not(.page-zoom-allowed),
+html:not(.page-zoom-allowed) body {
+    touch-action: pan-x pan-y;
+}
+
 *:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
@@ -15,13 +21,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     outline-offset: 1px;
 }
 
-.conn-filter:focus-visible, .log-filter:focus-visible {
+.log-filter:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
-}
-.nav-item:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: -2px;
 }
 
 ::selection {
@@ -30,9 +32,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 html[data-theme] body,
-html[data-theme] .header,
-html[data-theme] .sidebar,
+html[data-theme] .shell-sidebar,
 html[data-theme] .panel,
-html[data-theme] .bottom-bar {
+html[data-theme] .shell-tabbar {
     transition: background-color var(--transition-base), color var(--transition-base), border-color var(--transition-base);
 }

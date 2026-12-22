@@ -1,4 +1,4 @@
-/* Ratspeak voice messages: native LXST/Opus capture, review, and playback.
+/* Ratspeak voice messages: native Opus/Codec2 capture, review, and playback.
  * The native runtime owns microphone and codec state. This module owns only
  * the composer/player interaction so it can share LXMF's proven send path. */
 (function() {
@@ -30,18 +30,27 @@
     var recordingOwner = null;
     var recordingGeneration = 0;
     var recordingSessionId = '';
+    var recordingMaxDuration = 300000;
     var recordingStartPromise = null;
     var recordingStartRetirement = null;
     var recordingDiscardPromise = null;
     var recordingSendAdmissionStarted = false;
     var playbackGeneration = 0;
     var playbackCoordinator = null;
+    var retiringPlaybacks = [];
+    var PLAYBACK_RELEASE_TIMEOUT = 10000;
+    var PLAYBACK_RELEASE_MESSAGE = 'Audio is still shutting down. Try again shortly; if it stays unavailable, restart Ratspeak. Your draft can still be sent.';
     var previewPlaybackState = 'idle';
     var draftPlaybackKey = '';
     var draftPlaybackSequence = 0;
     var DRAFT_PLAYBACK_PREFIX = '__voice_memo_draft__:';
-    var pointerStartedRecording = false;
+    var pointerPressedRecord = false;
+    // Record takes Send's place once a message goes; a second tap meant for Send must not start a recording.
+    var RECORD_SETTLE_MS = 500;
+    var recordShownAt = 0;
     var nativeMobilePlaybackByLease = Object.create(null);
+    var pendingNativePlaybackStarts = 0;
+    var earlyNativePlaybackEvents = Object.create(null);
     var START_FAILURE_MESSAGE = "Ratspeak couldn't start recording. Check microphone access and the selected input device, then try again.";
     var ICON_PLAY = '<path d="M8 5v14l11-7z"/>';
     var ICON_PAUSE = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
@@ -108,7 +117,7 @@
         return formatDuration(clampPlaybackFraction(fraction) * duration) + ' of ' + formatDuration(duration);
     }
     function isAudio(audio) {
-        return Number(audio && audio.mode) === 0x10;
+        return Number(audio && audio.mode) === 0x10 || Number(audio && audio.mode) === 0x03;
     }
     function announce(text) {
         var node = el('voice-memo-announcer');
@@ -216,7 +225,8 @@
             recorder.hidden = next === 'idle';
             recorder.setAttribute('aria-busy', next === 'requesting_permission' || next === 'starting' || next === 'stopping' || next === 'sending' ? 'true' : 'false');
         }
-        if (compose) compose.style.display = next === 'idle' && window.lxmfActiveContact ? '' : 'none';
+        // With no conversation open, lxmf.js hides the whole composer.
+        if (compose) compose.style.display = next === 'idle' ? '' : 'none';
 
         var reviewing = next === 'review' || next === 'sending';
         var capturing = next === 'recording' || next === 'paused';
@@ -277,13 +287,17 @@
         var hasText = !!(input && input.value.trim());
         var hasAttachment = typeof lxmfPendingFile !== 'undefined' && !!lxmfPendingFile;
         var canRecord = available && recorderState === 'idle' && !hasText && !hasAttachment;
+        // One trailing slot: Record while the field is empty, Send once there is text or an attachment.
+        if (canRecord && recordButton.hidden) recordShownAt = Date.now();
         recordButton.hidden = !canRecord;
         sendButton.hidden = canRecord;
+        sendButton.disabled = !hasText && !hasAttachment;
     }
     function voiceCallOwnsAudio() {
         return typeof lxstVoiceState !== 'undefined' && !!(lxstVoiceState.active || lxstVoiceState.incoming);
     }
     function usesNativeVoiceMemoPlayback() {
+        if (RS.isWeb && RS.isWeb()) return false;
         return (typeof isIOS === 'function' && isIOS()) ||
             (typeof isAndroid === 'function' && isAndroid());
     }
@@ -328,9 +342,8 @@
     function stopAnyPlayback() {
         playbackGeneration += 1;
         if (playbackCoordinator && playbackCoordinator.watchdog) clearTimeout(playbackCoordinator.watchdog);
-        var stopping = Promise.resolve(true);
         if (activeAudio) {
-            try { stopping = Promise.resolve(activeAudio.pause()); } catch (_) {}
+            retirePlaybackAudio(activeAudio);
         }
         activeAudio = null;
         var previous = activeKey;
@@ -339,10 +352,7 @@
         if (isDraftPlaybackKey(previous) && previous === draftPlaybackKey) updatePreviewPlaybackProgress(0);
         else if (previous) updatePlayerProgress(previous, 0, false, 'idle');
         syncPreviewPlayButton(false, 'idle');
-        return stopping.catch(function(error) {
-            window.RS.diag('warn', '[voice memo] playback release failed:', error);
-            return false;
-        });
+        return waitForPlaybackRetirement();
     }
     function dismissComposerForRecording() {
         var input = el('lxmf-input');
@@ -364,23 +374,41 @@
         recordingTarget = canonicalConversationHash(owner.hash);
         recordingSessionId = '';
         setRecorderState('requesting_permission');
-        return stopAnyPlayback().then(function() {
+        return stopAnyPlayback().then(function(released) {
             if (!recorderOperationIsCurrent(generation, owner)) return false;
+            if (!released) {
+                recordingGeneration += 1;
+                recordingTarget = '';
+                recordingOwner = null;
+                setRecorderState('idle');
+                showToast(PLAYBACK_RELEASE_MESSAGE, 'toast-error', 6000);
+                return false;
+            }
             return dismissComposerForRecording();
         }).then(function() {
             if (!recorderOperationIsCurrent(generation, owner)) return false;
-            return RS.mediaPermissions.ensure({ audio: true });
-        }).then(function(granted) {
+            return microphoneAccess();
+        }).then(function(access) {
             if (!recorderOperationIsCurrent(generation, owner)) return false;
-            if (!granted) {
+            if (!access || !access.granted) {
                 recordingTarget = '';
                 recordingOwner = null;
-                showToast('Allow microphone access to record a voice message.', 'toast-warning', 4200);
+                showToast(microphoneDeniedMessage(), 'toast-warning', 5200);
+                setRecorderState('idle');
+                return false;
+            }
+            // The tap that brought up the system's prompt answered it; it
+            // records nothing. The prompt took the window off screen, which
+            // lets its host connection and audio device go, and a page still
+            // hidden must never open a microphone. The next tap records.
+            if (access.asked || document.hidden) {
+                recordingTarget = '';
+                recordingOwner = null;
                 setRecorderState('idle');
                 return false;
             }
             setRecorderState('starting');
-            var startPromise = RS.invoke('voice_memo_start');
+            var startPromise = RS.invoke('voice_memo_start', { args: { dest_hash: recordingTarget } });
             recordingStartPromise = startPromise;
             return startPromise.then(function(result) {
                 var sessionId = recordingSessionFrom(result);
@@ -390,13 +418,16 @@
                     return RS.invoke('voice_memo_cancel', { args: { session_id: sessionId } }).catch(function() {}).then(function() { return false; });
                 }
                 recordingSessionId = sessionId;
+                recordingMaxDuration = Number(result.max_duration_ms || 300000);
                 draft = null;
                 paused = false;
                 liveWaveform = [];
                 syncPauseButton();
                 renderRecorderWaveform([], true);
                 setRecorderState('recording');
-                announce('Recording voice message');
+                var timer = el('voice-memo-timer');
+                if (timer) timer.textContent = formatDuration(0) + ' / ' + formatDuration(recordingMaxDuration);
+                announce('Recording voice message. Maximum ' + (recordingMaxDuration >= 60000 ? Math.round(recordingMaxDuration / 60000) + ' minutes' : Math.round(recordingMaxDuration / 1000) + ' seconds') + '.');
                 voiceHaptic('light');
                 return true;
             }).catch(function(error) {
@@ -413,6 +444,26 @@
                 if (recordingStartPromise === startPromise) recordingStartPromise = null;
             });
         });
+    }
+    function microphoneAccess() {
+        if (typeof RS.mediaPermissions.request === 'function') return RS.mediaPermissions.request({ audio: true });
+        return RS.mediaPermissions.ensure({ audio: true }).then(function(granted) {
+            return { granted: !!granted, asked: false };
+        });
+    }
+    function microphoneDeniedMessage() {
+        // On desktop Ratspeak Core's host records: macOS lists its helper, Windows asks of desktop apps.
+        if (typeof isTauriDesktop === 'function' && isTauriDesktop()) {
+            var agent = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+            if (/Windows/.test(agent)) {
+                return 'Turn on Let desktop apps access your microphone in Settings › Privacy & security › Microphone to record voice messages.';
+            }
+            if (/Mac/.test(agent)) {
+                return 'Turn on the microphone for Ratspeak Core Host in System Settings › Privacy & Security › Microphone to record voice messages.';
+            }
+            return 'Ratspeak Core could not use a microphone. Check your sound settings to record voice messages.';
+        }
+        return 'Turn on the microphone for Ratspeak in Settings to record voice messages.';
     }
     function togglePause() {
         if (recorderState !== 'recording' && recorderState !== 'paused') return;
@@ -539,7 +590,7 @@
                     recordingSendAdmissionStarted = true;
                 }
             },
-        })).then(function() {
+        })).then(function(result) {
             if (generation !== recordingGeneration) return;
             draft = null;
             if (draftPlaybackKey === retiringPlaybackKey) draftPlaybackKey = '';
@@ -547,17 +598,31 @@
             recordingOwner = null;
             recordingSendAdmissionStarted = false;
             setRecorderState('idle');
-            announce('Voice message queued to send');
+            announce(result && result.cancelled ? 'Voice message cancelled' : 'Voice message queued to send');
             voiceHaptic('medium');
-        }).catch(function() {
+        }).catch(function(error) {
             if (generation !== recordingGeneration) return;
+            if (error && error.code === 'voice_retryable' && conversationOwnerIsCurrent(sendOwner)) {
+                draft = toSend;
+                draftPlaybackKey = createDraftPlaybackKey(toSend);
+                recordingSendAdmissionStarted = false;
+                renderRecorderWaveform(toSend.waveform || [], false);
+                var timer = el('voice-memo-timer');
+                if (timer) timer.textContent = formatDuration(toSend.duration_ms);
+                setRecorderState('review');
+                announce('Voice message not sent. Recording ready to retry.');
+                showToast('Couldn\'t send. Your recording is ready to retry.', 'toast-warning', 4200);
+                return;
+            }
             draft = null;
             if (draftPlaybackKey === retiringPlaybackKey) draftPlaybackKey = '';
             recordingTarget = '';
             recordingOwner = null;
             recordingSendAdmissionStarted = false;
             setRecorderState('idle');
-            showToast('Voice message wasn\'t sent. Record it again to retry.', 'toast-error', 4200);
+            var message = error && error.code === 'voice_send_uncertain' ? 'Send status unavailable. Check the conversation.' : 'Voice message wasn\'t sent. Record it again to retry.';
+            alertVoice(message);
+            showToast(message, 'toast-error', 4200);
         });
     }
     function retireAdmittedSendUi() {
@@ -589,7 +654,7 @@
     }
     function decodeDraftOrStored(source) {
         if (source.data_base64) {
-            return RS.invoke('voice_memo_decode_data', { args: { data_base64: source.data_base64 } });
+            return RS.invoke('voice_memo_decode_data', { args: { data_base64: source.data_base64, audio_mode: source.audio_mode == null ? 0x10 : source.audio_mode } });
         }
         return RS.invoke('voice_memo_decode_stored', { args: { stored_name: source.stored_name } });
     }
@@ -666,6 +731,7 @@
                 nativeSource: {
                     data_base64: source && source.data_base64 || '',
                     stored_name: source && source.stored_name || '',
+                    audio_mode: source && source.audio_mode != null ? source.audio_mode : 0x10,
                 },
                 duration_ms: Number(nativeMetadata.duration_ms || 0),
                 waveform: nativeMetadata.waveform || [],
@@ -723,13 +789,29 @@
     function onNativeMobilePlaybackEvent(data) {
         var leaseId = String(data && (data.lease_id || data.session_id) || '');
         var handle = leaseId && nativeMobilePlaybackByLease[leaseId];
-        if (handle && typeof handle._nativeUpdate === 'function') handle._nativeUpdate(data);
+        if (handle && typeof handle._nativeUpdate === 'function') {
+            handle._nativeUpdate(data);
+        } else if (leaseId && pendingNativePlaybackStarts &&
+            ['playing', 'ended', 'error'].indexOf(data.state) !== -1) {
+            // Native events and the invoke reply use independent IPC paths.
+            // Keep only bounded status (never media) until the exact returned
+            // lease can be installed. A short memo may already have ended.
+            var previous = earlyNativePlaybackEvents[leaseId];
+            if (previous && previous.state !== 'playing') return;
+            earlyNativePlaybackEvents[leaseId] = {
+                state: data.state, position_ms: data.position_ms, duration_ms: data.duration_ms,
+            };
+            var leases = Object.keys(earlyNativePlaybackEvents);
+            if (leases.length > 16) delete earlyNativePlaybackEvents[leases[0]];
+        }
     }
     function createNativeMobilePlayback(item) {
         var handle = createEventedPlaybackHandle();
         var source = item.nativeSource || {};
         var leaseId = '';
         var positionMs = 0;
+        var seekRevision = 0;
+        var leaseSeekRevision = 0;
         var desiredPlaying = false;
         var transition = Promise.resolve();
         handle.nativeVoiceMemo = true;
@@ -743,12 +825,14 @@
         function stopLease() {
             if (!leaseId) return Promise.resolve(true);
             var stoppingLease = leaseId;
+            var stoppingSeekRevision = leaseSeekRevision;
             delete nativeMobilePlaybackByLease[stoppingLease];
             leaseId = '';
             return RS.invoke('voice_memo_playback_session_stop', {
                 args: { lease_id: stoppingLease },
             }).then(function(result) {
-                if (result && Number.isFinite(Number(result.position_ms))) {
+                if (stoppingSeekRevision === seekRevision && result &&
+                    result.position_ms != null && Number.isFinite(Number(result.position_ms))) {
                     positionMs = Math.max(0, Number(result.position_ms));
                     handle._emit('timeupdate');
                 }
@@ -764,16 +848,23 @@
         function startLease() {
             if (!desiredPlaying) return false;
             if (handle.duration && positionMs >= handle.duration * 1000) positionMs = 0;
-            var args = { position_ms: Math.max(0, Math.round(positionMs)) };
+            var startingSeekRevision = seekRevision;
+            var args = { position_ms: Math.max(0, Math.round(positionMs)), audio_mode: source.audio_mode == null ? 0x10 : source.audio_mode };
             if (source.data_base64) args.data_base64 = source.data_base64;
             else if (source.stored_name) args.stored_name = source.stored_name;
             else return Promise.reject(new Error('Voice message playback source is unavailable'));
-            return RS.invoke('voice_memo_playback_start', { args: args }).then(function(result) {
+            pendingNativePlaybackStarts += 1;
+            return Promise.resolve().then(function() {
+                return RS.invoke('voice_memo_playback_start', { args: args });
+            }).then(function(result) {
                 var startedLease = String(result && result.lease_id || '');
                 if (!startedLease) throw new Error('Native voice message playback did not return a lease');
                 leaseId = startedLease;
+                leaseSeekRevision = startingSeekRevision;
                 nativeMobilePlaybackByLease[startedLease] = handle;
-                positionMs = Math.max(0, Number(result.position_ms || positionMs));
+                if (startingSeekRevision === seekRevision && result.position_ms != null) {
+                    positionMs = Math.max(0, Number(result.position_ms));
+                }
                 if (Number(result.duration_ms) > 0) {
                     item.duration_ms = Number(result.duration_ms);
                     handle.duration = item.duration_ms / 1000;
@@ -782,7 +873,14 @@
                     item.waveform = result.waveform;
                 }
                 if (!desiredPlaying) return stopLease().then(function() { return false; });
+                if (startingSeekRevision !== seekRevision) return stopLease().then(startLease);
+                var early = earlyNativePlaybackEvents[startedLease];
+                delete earlyNativePlaybackEvents[startedLease];
+                if (early) handle._nativeUpdate(early);
                 return true;
+            }).finally(function() {
+                pendingNativePlaybackStarts -= 1;
+                if (!pendingNativePlaybackStarts) earlyNativePlaybackEvents = Object.create(null);
             });
         }
         handle.play = function() {
@@ -801,6 +899,8 @@
             });
         };
         handle._nativeUpdate = function(data) {
+            // Progress from output that is being replaced cannot undo a newer seek.
+            if (leaseSeekRevision !== seekRevision) return;
             positionMs = Math.max(0, Number(data && data.position_ms || positionMs));
             if (Number(data && data.duration_ms) > 0) {
                 item.duration_ms = Number(data.duration_ms);
@@ -829,10 +929,12 @@
         Object.defineProperty(handle, 'currentTime', {
             get: function() { return positionMs / 1000; },
             set: function(value) {
+                seekRevision += 1;
                 positionMs = Math.max(0, Math.min(handle.duration || Infinity, Number(value) || 0)) * 1000;
                 handle._emit('timeupdate');
                 if (!leaseId) return;
                 queueTransition(function() {
+                    if (!leaseId || leaseSeekRevision === seekRevision) return true;
                     return stopLease().then(function() {
                         return desiredPlaying ? startLease() : true;
                     });
@@ -852,66 +954,6 @@
         if (usesNativeVoiceMemoPlayback()) return createNativeMobilePlayback(item);
         return createMediaPlayback(item);
     }
-    function startPreviewAttempt(coordinator) {
-        return createPlayback(coordinator.item).then(function(audio) {
-            if (coordinator.generation !== playbackGeneration) return false;
-            coordinator.audio = audio;
-            coordinator.progressProven = false;
-            coordinator.baseline = Number(audio.currentTime || 0);
-            activeAudio = audio;
-            activeKey = coordinator.key;
-            playbackCoordinator = coordinator;
-            updatePreviewPlaybackProgress(audio.duration ? audio.currentTime / audio.duration : 0);
-            syncPreviewPlayButton(false, coordinator.recoveryCount ? 'recovering' : 'starting');
-            audio.addEventListener('timeupdate', function() {
-                if (!playbackAttemptIsCurrent(coordinator, audio)) return;
-                var timer = el('voice-memo-timer');
-                if (timer) timer.textContent = formatDuration(audio.currentTime * 1000);
-                updatePreviewPlaybackProgress(audio.duration ? audio.currentTime / audio.duration : 0);
-                if (!coordinator.progressProven && audio.currentTime > coordinator.baseline + 0.02) {
-                    coordinator.progressProven = true;
-                    clearPlaybackWatchdog(coordinator);
-                    syncPreviewPlayButton(true, 'playing');
-                }
-            });
-            audio.addEventListener('ended', function() {
-                if (!playbackAttemptIsCurrent(coordinator, audio)) return;
-                clearPlaybackWatchdog(coordinator);
-                var timer = el('voice-memo-timer');
-                if (timer) timer.textContent = formatDuration(coordinator.item.duration_ms);
-                updatePreviewPlaybackProgress(1);
-                syncPreviewPlayButton(false, 'ended');
-                activeAudio = null;
-                activeKey = '';
-                playbackCoordinator = null;
-            });
-            return playWithAudioSession(audio).then(function() {
-                if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
-                clearPlaybackWatchdog(coordinator);
-                coordinator.watchdog = setTimeout(function() {
-                    if (!playbackAttemptIsCurrent(coordinator, audio) || coordinator.progressProven) return;
-                    if (coordinator.recoveryCount < 1) {
-                        coordinator.recoveryCount += 1;
-                        syncPreviewPlayButton(false, 'recovering');
-                        releasePlaybackAttempt(coordinator).then(function() {
-                            if (playbackAttemptIsCurrent(coordinator, audio)) {
-                                startPreviewAttempt(coordinator).catch(function(error) {
-                                    playbackError(coordinator, audio, error);
-                                });
-                            }
-                        });
-                        return;
-                    }
-                    playbackError(coordinator, audio, new Error('Voice message playback did not start'));
-                }, (window.RS && RS.config && RS.config.VOICE_PLAYBACK_START_TIMEOUT) || 2000);
-                return true;
-            }).catch(function(error) {
-                if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
-                playbackError(coordinator, audio, error);
-                return false;
-            });
-        });
-    }
     function togglePreviewPlayback() {
         if (recorderState !== 'review' || !draft) return;
         if (previewPlaybackState === 'starting' || previewPlaybackState === 'recovering') return;
@@ -927,32 +969,27 @@
             ready.then(function(canPlay) {
                 if (!canPlay || !playbackAttemptIsCurrent(coordinator, audio)) return;
                 if (audio.paused) {
-                    coordinator.baseline = Number(audio.currentTime || 0);
-                    coordinator.progressProven = false;
-                    syncPreviewPlayButton(false, 'starting');
-                    playWithAudioSession(audio).then(function() {
-                        if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
-                        clearPlaybackWatchdog(coordinator);
-                        coordinator.watchdog = setTimeout(function() {
-                            if (playbackAttemptIsCurrent(coordinator, audio) && !coordinator.progressProven) {
-                                playbackError(coordinator, audio, new Error('Voice message playback did not start'));
-                            }
-                        }, (window.RS && RS.config && RS.config.VOICE_PLAYBACK_START_TIMEOUT) || 2000);
-                        return true;
-                    }).catch(function(error) { playbackError(coordinator, audio, error); });
+                    coordinator.recoveryCount = 0;
+                    resumePlaybackAttempt(coordinator);
                 } else {
+                    coordinator.playingRequested = false;
                     audio.pause();
                     clearPlaybackWatchdog(coordinator);
-                    syncPreviewPlayButton(false, 'paused');
+                    setCoordinatorState(coordinator, 'paused');
                 }
             });
             return;
         }
         var stopped = stopAnyPlayback();
         var generation = playbackGeneration;
+        var previewDraft = draft;
         ready.then(function(canPlay) {
             if (!canPlay) return null;
-            return stopped.then(function() { return ensurePlayback(key, draft); });
+            return stopped.then(function(released) {
+                if (generation !== playbackGeneration || draft !== previewDraft || recorderState !== 'review') return null;
+                if (!released) throw new Error(PLAYBACK_RELEASE_MESSAGE);
+                return ensurePlayback(key, previewDraft);
+            });
         }).then(function(item) {
             if (!item || generation !== playbackGeneration) return null;
             var coordinator = {
@@ -964,20 +1001,16 @@
                 progressProven: false,
                 recoveryCount: 0,
                 baseline: 0,
+                preview: true,
             };
             playbackCoordinator = coordinator;
-            return startPreviewAttempt(coordinator);
+            return startPlaybackAttempt(coordinator);
         }).catch(function(error) {
             if (generation !== playbackGeneration) return;
+            syncPreviewPlayButton(false, 'error');
+            alertVoice((error && error.message) || 'Could not prepare voice message playback.');
             showToast((error && error.message) || 'Could not prepare voice message playback.', 'toast-error', 4000);
         });
-    }
-    function playbackError(coordinator, audio, error) {
-        if (!playbackAttemptIsCurrent(coordinator, audio)) return;
-        window.RS.diag('warn', '[voice memo] playback failed:', error && (error.name || error.message || error));
-        stopAnyPlayback();
-        syncPreviewPlayButton(false, 'error');
-        showToast('Could not play this voice message.', 'toast-error', 3500);
     }
     function syncPreviewPlayButton(playing, state) {
         previewPlaybackState = state || (playing ? 'playing' : 'idle');
@@ -990,8 +1023,10 @@
         button.dataset.playbackState = previewPlaybackState;
         button.setAttribute('aria-label', playing ? 'Pause voice message' :
             busy ? (previewPlaybackState === 'recovering' ? 'Restoring voice message playback' : 'Starting voice message playback') :
+                previewPlaybackState === 'error' ? 'Try voice message preview again' :
                 'Play voice message');
-        button.title = playing ? 'Pause preview' : busy ? 'Preparing preview' : 'Play preview';
+        button.title = playing ? 'Pause preview' : busy ? 'Preparing preview' :
+            previewPlaybackState === 'error' ? 'Try preview again' : 'Play preview';
     }
 
     function renderAudio(audio, message) {
@@ -1012,7 +1047,7 @@
             initialState === 'recovering' || initialState === 'stalled' ? 'Restoring playback' :
             initialState === 'error' ? 'Couldn\'t play' : '';
         return '<div class="voice-memo-player' + (loading ? ' is-loading' : '') + '" data-playback-state="' + initialState + '" data-voice-key="' + esc(key) + '" data-stored-name="' + esc(storedName) + '" data-audio-supported="' + (unsupported ? '0' : '1') + '">' +
-            '<button class="voice-memo-player-play" type="button" aria-label="Play voice message"' + (disabled ? ' disabled' : '') + '>' +
+            '<button class="ui-btn ui-btn--icon voice-memo-player-play" type="button" aria-label="Play voice message"' + (disabled ? ' disabled' : '') + '>' +
                 '<svg class="voice-memo-player-icon" width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' + ICON_PLAY + '</svg>' +
                 '<span class="loading-spinner voice-memo-player-spinner" aria-hidden="true"></span>' +
             '</button>' +
@@ -1039,6 +1074,7 @@
         if (local) {
             return {
                 data_base64: local.data_base64,
+                audio_mode: local.audio_mode == null ? 0x10 : local.audio_mode,
                 duration_ms: local.duration_ms,
                 waveform: local.waveform || [],
             };
@@ -1142,45 +1178,164 @@
     function releasePlaybackAttempt(coordinator) {
         clearPlaybackWatchdog(coordinator);
         if (coordinator && coordinator.audio) {
-            try { return Promise.resolve(coordinator.audio.pause()); } catch (_) {}
+            coordinator.playingRequested = false;
+            retirePlaybackAudio(coordinator.audio);
+            return waitForPlaybackRetirement();
         }
         return Promise.resolve(true);
     }
-    function failPlaybackCoordinator(coordinator, message) {
-        if (!coordinator || playbackCoordinator !== coordinator) return;
-        releasePlaybackAttempt(coordinator);
-        rebindCoordinatorPlayer(coordinator);
-        if (playbackByKey[coordinator.key]) playbackByKey[coordinator.key].ui_state = 'error';
-        setPlayerState(coordinator.player, 'error', message || 'Couldn\'t play');
+    function retirePlaybackAudio(audio) {
+        var entry = retiringPlaybacks.find(function(value) { return value.audio === audio; });
+        if (entry && entry.pending) return entry.pending;
+        if (!entry) {
+            entry = { audio: audio, pending: null };
+            retiringPlaybacks.push(entry);
+        }
+        var stopping;
+        try { stopping = Promise.resolve(audio.pause()); }
+        catch (error) { stopping = Promise.reject(error); }
+        stopping = stopping.catch(function(error) {
+            window.RS.diag('warn', '[voice memo] playback release failed:', error);
+            return false;
+        });
+        entry.pending = stopping.then(function(released) {
+            entry.pending = null;
+            if (released !== false) {
+                retiringPlaybacks = retiringPlaybacks.filter(function(value) { return value !== entry; });
+            }
+            // Failed stops retain the exact handle/lease for the next retry.
+            return released !== false;
+        });
+        return entry.pending;
+    }
+    function waitForPlaybackRetirement() {
+        // Bound the caller's wait, not the native ownership lifetime. A late
+        // start/stop still owns its exact lease; no timeout admits new audio.
+        var pending = retiringPlaybacks.slice().map(function(entry) {
+            return entry.pending || retirePlaybackAudio(entry.audio);
+        });
+        if (!pending.length) return Promise.resolve(true);
+        return new Promise(function(resolve) {
+            var timer = setTimeout(function() { resolve(false); }, PLAYBACK_RELEASE_TIMEOUT);
+            Promise.all(pending).then(function(results) {
+                clearTimeout(timer);
+                resolve(results.every(function(released) { return released !== false; }));
+            });
+        });
+    }
+    function setCoordinatorState(coordinator, state, message) {
+        if (coordinator.preview) {
+            syncPreviewPlayButton(state === 'playing', state);
+        } else {
+            rebindCoordinatorPlayer(coordinator);
+            setPlayerState(coordinator.player, state, message);
+        }
+    }
+    function coordinatorPosition(coordinator) {
+        var duration = Number(coordinator.item.duration_ms || 0) / 1000;
+        var position = Math.max(0, Number(coordinator.audio.currentTime) || 0);
+        return duration > 0 ? Math.min(duration, position) : position;
+    }
+    function renderCoordinatorProgress(coordinator, position, state) {
+        var duration = Number(coordinator.item.duration_ms || 0) / 1000;
+        var fraction = duration > 0 ? clampPlaybackFraction(position / duration) : 0;
+        if (coordinator.preview) {
+            updatePreviewPlaybackProgress(fraction);
+            var timer = el('voice-memo-timer');
+            if (timer) timer.textContent = formatDuration(position * 1000);
+            setCoordinatorState(coordinator, state);
+        } else {
+            rebindCoordinatorPlayer(coordinator);
+            updatePlayerProgress(coordinator.key, fraction, state === 'playing', state);
+        }
+    }
+    function finishPlaybackCoordinator(coordinator) {
+        if (!playbackAttemptIsCurrent(coordinator, coordinator.audio)) return;
+        renderCoordinatorProgress(coordinator, Number(coordinator.item.duration_ms || 0) / 1000, 'ended');
         activeAudio = null;
         activeKey = '';
         playbackCoordinator = null;
+        releasePlaybackAttempt(coordinator);
+    }
+    function failPlaybackCoordinator(coordinator, message) {
+        if (!coordinator || playbackCoordinator !== coordinator) return;
+        if (playbackByKey[coordinator.key]) playbackByKey[coordinator.key].ui_state = 'error';
+        setCoordinatorState(coordinator, 'error', message || 'Couldn\'t play');
+        activeAudio = null;
+        activeKey = '';
+        playbackCoordinator = null;
+        releasePlaybackAttempt(coordinator);
+        if (coordinator.preview) {
+            alertVoice('Could not play the preview. Try again.');
+            showToast('Could not play the preview. Try again.', 'toast-error', 3500);
+        }
+    }
+    function armPlaybackWatchdog(coordinator, audio) {
+        clearPlaybackWatchdog(coordinator);
+        coordinator.watchdog = setTimeout(function() {
+            if (!playbackAttemptIsCurrent(coordinator, audio) || !coordinator.playingRequested) return;
+            // No start reply means there is no known lease to safely replace.
+            // Fail visibly and retire it when the pending command settles.
+            if (coordinator.startPending || coordinator.recoveryCount >= 1) {
+                failPlaybackCoordinator(coordinator, 'Couldn\'t play. Try again.');
+                return;
+            }
+            coordinator.recoveryCount += 1;
+            coordinator.resumePosition = coordinatorPosition(coordinator);
+            setCoordinatorState(coordinator, 'recovering', 'Restoring playback');
+            releasePlaybackAttempt(coordinator).then(function(released) {
+                if (!playbackAttemptIsCurrent(coordinator, audio)) return;
+                if (released === false) {
+                    failPlaybackCoordinator(coordinator, 'Audio is still shutting down. Restart Ratspeak if it stays unavailable.');
+                    if (coordinator.preview) {
+                        alertVoice(PLAYBACK_RELEASE_MESSAGE);
+                        showToast(PLAYBACK_RELEASE_MESSAGE, 'toast-error', 6000);
+                    }
+                    return;
+                }
+                startPlaybackAttempt(coordinator).catch(function() {
+                    failPlaybackCoordinator(coordinator, 'Couldn\'t play');
+                });
+            });
+        }, coordinator.startPending ? 10000 :
+            (window.RS && RS.config && RS.config.VOICE_PLAYBACK_START_TIMEOUT) || 2000);
     }
     function attachPlaybackEvents(coordinator, audio) {
         audio.addEventListener('timeupdate', function() {
             if (!playbackAttemptIsCurrent(coordinator, audio)) return;
-            rebindCoordinatorPlayer(coordinator);
-            var fraction = audio.duration ? audio.currentTime / audio.duration : 0;
-            if (!coordinator.progressProven && audio.currentTime > coordinator.baseline + 0.02) {
-                coordinator.progressProven = true;
-                clearPlaybackWatchdog(coordinator);
-                setPlayerState(coordinator.player, 'playing');
+            var position = coordinatorPosition(coordinator);
+            if (!coordinator.playingRequested || audio.paused) {
+                var state = coordinator.preview ? previewPlaybackState : coordinator.item.ui_state;
+                // Paused seeks still update position, but are not playback
+                // progress. Teardown ticks must not overwrite recovery/error.
+                if (!coordinator.playingRequested && audio.paused && state === 'paused') {
+                    renderCoordinatorProgress(coordinator, position, 'paused');
+                }
+                return;
             }
-            updatePlayerProgress(coordinator.key, fraction, coordinator.progressProven && !audio.paused,
-                coordinator.progressProven ? (audio.paused ? 'paused' : 'playing') : coordinator.player.dataset.playbackState);
-            var currentTime = coordinator.player.querySelector('.voice-memo-player-time');
-            if (currentTime) currentTime.textContent = formatDuration(audio.currentTime * 1000);
+            if (position < coordinator.baseline) {
+                // Seeking backwards must rebase the progress deadline, not
+                // wait until the old position is reached again.
+                coordinator.baseline = position;
+                if (coordinator.progressProven) renderCoordinatorProgress(coordinator, position, 'playing');
+                armPlaybackWatchdog(coordinator, audio);
+            }
+            if (position > coordinator.baseline + 0.02) {
+                coordinator.baseline = position;
+                coordinator.progressProven = true;
+                renderCoordinatorProgress(coordinator, position, 'playing');
+                // Progress keeps extending one bounded liveness deadline. A
+                // single early tick is not proof the rest of the memo played.
+                armPlaybackWatchdog(coordinator, audio);
+            }
+            var duration = Number(coordinator.item.duration_ms || 0) / 1000;
+            if (coordinator.progressProven && duration > 0 && position >= duration) {
+                finishPlaybackCoordinator(coordinator);
+            }
         });
         audio.addEventListener('ended', function() {
             if (!playbackAttemptIsCurrent(coordinator, audio)) return;
-            rebindCoordinatorPlayer(coordinator);
-            clearPlaybackWatchdog(coordinator);
-            updatePlayerProgress(coordinator.key, 1, false, 'ended');
-            var finalTime = coordinator.player.querySelector('.voice-memo-player-time');
-            if (finalTime) finalTime.textContent = formatDuration(coordinator.item.duration_ms);
-            activeAudio = null;
-            activeKey = '';
-            playbackCoordinator = null;
+            finishPlaybackCoordinator(coordinator);
         });
         audio.addEventListener('error', function() {
             if (!playbackAttemptIsCurrent(coordinator, audio)) return;
@@ -1191,49 +1346,37 @@
         if (!coordinator || coordinator.generation !== playbackGeneration) return Promise.resolve(false);
         return createPlayback(coordinator.item).then(function(audio) {
             if (coordinator.generation !== playbackGeneration) return false;
-            if (!rebindCoordinatorPlayer(coordinator)) {
+            if (!coordinator.preview && !rebindCoordinatorPlayer(coordinator)) {
                 try { audio.pause(); } catch (_) {}
                 return false;
             }
             coordinator.audio = audio;
-            coordinator.progressProven = false;
-            coordinator.baseline = Number(audio.currentTime || 0);
+            if (coordinator.resumePosition) audio.currentTime = coordinator.resumePosition;
             activeAudio = audio;
             activeKey = coordinator.key;
             attachPlaybackEvents(coordinator, audio);
-            updatePlayerProgress(
-                coordinator.key,
-                audio.duration ? audio.currentTime / audio.duration : 0,
-                false,
-                coordinator.recoveryCount ? 'recovering' : 'starting',
-            );
-            return playWithAudioSession(audio).then(function() {
-                if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
-                rebindCoordinatorPlayer(coordinator);
-                clearPlaybackWatchdog(coordinator);
-                coordinator.watchdog = setTimeout(function() {
-                    if (!playbackAttemptIsCurrent(coordinator, audio) || coordinator.progressProven) return;
-                    if (coordinator.recoveryCount < 1) {
-                        coordinator.recoveryCount += 1;
-                        setPlayerState(coordinator.player, 'recovering', 'Restoring playback');
-                        releasePlaybackAttempt(coordinator).then(function() {
-                            if (coordinator.generation === playbackGeneration) {
-                                startPlaybackAttempt(coordinator).catch(function() {
-                                    failPlaybackCoordinator(coordinator, 'Couldn\'t play');
-                                });
-                            }
-                        });
-                        return;
-                    }
-                    failPlaybackCoordinator(coordinator, 'Couldn\'t play');
-                }, (window.RS && RS.config && RS.config.VOICE_PLAYBACK_START_TIMEOUT) || 2000);
-                return true;
-            }).catch(function(error) {
-                if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
-                failPlaybackCoordinator(coordinator, 'Couldn\'t play');
-                window.RS.diag('warn', '[voice memo] playback failed:', error);
-                return false;
-            });
+            return resumePlaybackAttempt(coordinator);
+        });
+    }
+    function resumePlaybackAttempt(coordinator) {
+        var audio = coordinator.audio;
+        coordinator.progressProven = false;
+        coordinator.baseline = coordinatorPosition(coordinator);
+        coordinator.playingRequested = true;
+        coordinator.startPending = true;
+        renderCoordinatorProgress(coordinator, coordinator.baseline,
+            coordinator.recoveryCount ? 'recovering' : 'starting');
+        armPlaybackWatchdog(coordinator, audio);
+        return playWithAudioSession(audio).then(function() {
+            if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
+            coordinator.startPending = false;
+            armPlaybackWatchdog(coordinator, audio);
+            return true;
+        }).catch(function(error) {
+            if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
+            failPlaybackCoordinator(coordinator, 'Couldn\'t play');
+            window.RS.diag('warn', '[voice memo] playback failed:', error);
+            return false;
         });
     }
     function togglePlayer(player) {
@@ -1250,24 +1393,9 @@
                 if (!currentPlayer) return;
                 if (audio.paused) {
                     coordinator.recoveryCount = 0;
-                    coordinator.progressProven = false;
-                    coordinator.baseline = Number(audio.currentTime || 0);
-                    setPlayerState(currentPlayer, 'starting');
-                    playWithAudioSession(audio).then(function() {
-                        if (!playbackAttemptIsCurrent(coordinator, audio)) return false;
-                        clearPlaybackWatchdog(coordinator);
-                        coordinator.watchdog = setTimeout(function() {
-                            if (playbackAttemptIsCurrent(coordinator, audio) && !coordinator.progressProven) {
-                                failPlaybackCoordinator(coordinator, 'Couldn\'t play');
-                            }
-                        }, (window.RS && RS.config && RS.config.VOICE_PLAYBACK_START_TIMEOUT) || 2000);
-                        return true;
-                    }).catch(function(error) {
-                        if (playbackAttemptIsCurrent(coordinator, audio)) {
-                            failPlaybackCoordinator(coordinator, 'Couldn\'t play');
-                        }
-                    });
+                    resumePlaybackAttempt(coordinator);
                 } else {
+                    coordinator.playingRequested = false;
                     audio.pause();
                     clearPlaybackWatchdog(coordinator);
                     setPlayerState(currentPlayer, 'paused');
@@ -1280,7 +1408,11 @@
         setPlayerState(player, 'loading');
         ready.then(function(canPlay) {
             if (!canPlay) return null;
-            return stopped.then(function() { return ensurePlayback(key, source); });
+            return stopped.then(function(released) {
+                if (generation !== playbackGeneration) return null;
+                if (!released) throw new Error(PLAYBACK_RELEASE_MESSAGE);
+                return ensurePlayback(key, source);
+            });
         }).then(function(item) {
             if (!item || generation !== playbackGeneration) return null;
             var currentPlayer = currentPlayerForKey(key);
@@ -1305,7 +1437,7 @@
             var currentCoordinator = playbackCoordinator && playbackCoordinator.generation === generation &&
                 playbackCoordinator.key === key ? playbackCoordinator : null;
             if (!currentCoordinator) {
-                setPlayerState(currentPlayer, 'error', 'Voice message unavailable');
+                setPlayerState(currentPlayer, 'error', error && error.message || 'Voice message unavailable');
                 window.RS.diag('warn', '[voice memo] decode failed:', error);
             } else {
                 failPlaybackCoordinator(currentCoordinator, 'Couldn\'t play');
@@ -1471,12 +1603,29 @@
             return;
         }
         var timer = el('voice-memo-timer');
-        if (timer && typeof data.duration_ms === 'number') timer.textContent = formatDuration(data.duration_ms);
+        if (timer && typeof data.duration_ms === 'number') timer.textContent = formatDuration(data.duration_ms) + ' / ' + formatDuration(recordingMaxDuration);
         var recorder = el('lxmf-voice-recorder');
         if (recorder && (data.state === 'recording' || data.state === 'paused')) recorder.dataset.state = data.state;
         syncPauseButton();
     }
 
+    // Asked at load and again by the app bootstrap each time the host
+    // becomes ready, since a load before it (first launch) cannot answer.
+    function probeAvailability(onStatus) {
+        if (RS.isWeb && RS.isWeb()) {
+            available = false;
+            syncComposer();
+            return Promise.resolve();
+        }
+        return RS.invoke('voice_memo_status').then(function(status) {
+            available = true;
+            if (onStatus) onStatus(status);
+            syncComposer();
+        }).catch(function() {
+            available = false;
+            syncComposer();
+        });
+    }
     function init() {
         var record = el('voice-memo-record-btn');
         var pauseButton = el('voice-memo-pause-btn');
@@ -1488,20 +1637,21 @@
         if (record) {
             // Starting on pointer-down makes touch-and-hold feel immediate;
             // keyboard activation still uses click for accessibility.
+            // The click after a press belongs to that press, even one ignored for landing too soon.
             record.addEventListener('pointerdown', function(event) {
                 if (event.button !== undefined && event.button !== 0) return;
-                pointerStartedRecording = true;
-                startRecording();
+                pointerPressedRecord = true;
+                if (Date.now() - recordShownAt >= RECORD_SETTLE_MS) startRecording();
             });
             record.addEventListener('click', function() {
-                if (pointerStartedRecording) {
-                    pointerStartedRecording = false;
+                if (pointerPressedRecord) {
+                    pointerPressedRecord = false;
                     return;
                 }
-                startRecording();
+                if (Date.now() - recordShownAt >= RECORD_SETTLE_MS) startRecording();
             });
             record.addEventListener('pointercancel', function() {
-                pointerStartedRecording = false;
+                pointerPressedRecord = false;
             });
         }
         if (pauseButton) pauseButton.addEventListener('click', togglePause);
@@ -1514,13 +1664,14 @@
             if (document.hidden) stopAnyPlayback();
             if (document.hidden && recorderState !== 'idle') {
                 if (retireAdmittedSendUi()) return;
+                // Android's permission sheet hides the page; its answer
+                // returns the composer to rest without a word.
                 var permissionOnly = recorderState === 'requesting_permission' &&
                     !recordingSessionId && !recordingStartPromise && !draft;
-                if (!permissionOnly) {
-                    showToast('Voice message discarded while Ratspeak was in the background.', 'toast-warning', 4200);
-                    alertVoice('Voice message discarded while Ratspeak was in the background');
-                }
-                discardRecording({ report: !permissionOnly });
+                if (permissionOnly) return;
+                showToast('Voice message discarded while Ratspeak was in the background.', 'toast-warning', 4200);
+                alertVoice('Voice message discarded while Ratspeak was in the background');
+                discardRecording({ report: true });
             }
         });
         window.addEventListener('pagehide', function() {
@@ -1529,18 +1680,13 @@
         });
         renderRecorderWaveform([], false);
         syncComposer();
-        RS.invoke('voice_memo_status').then(function(status) {
-            available = true;
+        probeAvailability(function(status) {
             if (status && status.state && status.state !== 'idle') {
                 // A WebView reload must never leave an unseen microphone live.
                 if (status.session_id) {
                     RS.invoke('voice_memo_cancel', { args: { session_id: status.session_id } }).catch(function() {});
                 }
             }
-            syncComposer();
-        }).catch(function() {
-            available = false;
-            syncComposer();
         });
         RS.listen('voice_memo_recording', onRecordingEvent).catch(function() {});
         if (usesNativeVoiceMemoPlayback()) {
@@ -1577,9 +1723,12 @@
         });
     }
 
-    function handleAudioInterruption() {
+    // Only the recording the network service released; a late event for an
+    // earlier one leaves the current recording alone.
+    function handleAudioInterruption(sessionToken) {
+        if (!sessionToken || sessionToken !== recordingSessionId) return Promise.resolve();
         return stopAnyPlayback().then(function() {
-            if (recorderState === 'idle') {
+            if (recorderState === 'idle' || sessionToken !== recordingSessionId) {
                 return;
             }
             if (retireAdmittedSendUi()) return;
@@ -1591,11 +1740,13 @@
 
     window.RS = window.RS || {};
     RS.voiceMemos = {
+        hasPendingRecording: function() { return recorderState !== 'idle'; },
         isAudio: isAudio,
         renderAudio: renderAudio,
         registerDraft: registerDraft,
         hydratePlayers: hydratePlayers,
         syncComposer: syncComposer,
+        refreshAvailability: function() { return probeAvailability(); },
         discard: discardRecording,
         stopPlayback: stopAnyPlayback,
         formatDuration: formatDuration,

@@ -3,8 +3,16 @@
     "deep-link": {
       "desktop": {
         "schemes": [
-          "ratspeak"
+          "ratspeak",
+          "lxm"
         ]
+      }
+    }
+  },
+  "bundle": {
+    "macOS": {
+      "files": {
+        "Library/LaunchAgents/org.ratspeak.desktop.app.plist": "macos/org.ratspeak.desktop.app.plist"
       }
     }
   }

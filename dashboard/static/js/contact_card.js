@@ -1,7 +1,9 @@
 (function() {
     var CONTACT_QR_FILE = 'ratspeak-contact-card.png';
+    var LEGACY_QR_FILE = 'ratspeak-contact-legacy.png';
     var CONTACT_SCAN_MAX_IMAGE_DIMENSION = 1800;
-    var activeContactAddDial = null;
+    // The longest payload a scan accepts is a paper link.
+    var CONTACT_SCAN_MAX_TEXT_CHARS = 4096;
 
     function contactScanDiag(step, detail) {
         if (!window.RS || typeof RS.diag !== 'function') return;
@@ -14,20 +16,8 @@
         if (name === 'qr') {
             return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M19 14h2"/><path d="M14 21h7v-2"/><path d="M19 17h2"/></svg>';
         }
-        if (name === 'scan') {
-            return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3H5a2 2 0 0 0-2 2v2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></svg>';
-        }
-        if (name === 'image') {
-            return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>';
-        }
         if (name === 'copy') {
             return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><rect x="2" y="2" width="13" height="13" rx="2"/></svg>';
-        }
-        if (name === 'share') {
-            return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.59 13.51l6.82 3.98"/><path d="M15.41 6.51 8.59 10.49"/></svg>';
-        }
-        if (name === 'address') {
-            return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7" r="4"/><path d="M15 19a6 6 0 0 0-12 0"/><path d="M19 8v6"/><path d="M22 11h-6"/></svg>';
         }
         return '';
     }
@@ -65,15 +55,90 @@
         return out;
     }
 
-    function QrContactCard(text) {
-        var VERSION = 13;
-        var SIZE = 69;
-        var ALIGNMENT_POSITIONS = [6, 34, 62];
-        var ERROR_CORRECTION_FORMAT_BITS = 3; // Error correction Q, mask value added separately.
+    // ISO/IEC 18004 block structure, indexed [ecc][version]; index 0 unused.
+    var QR_ECC_ORDER = ['L', 'M', 'Q', 'H'];
+    var QR_ECC_FORMAT_BITS = { L: 1, M: 0, Q: 3, H: 2 };
+    var QR_ECC_CODEWORDS_PER_BLOCK = {
+        L: [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+        M: [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+        Q: [-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+        H: [-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    };
+    var QR_ECC_BLOCKS = {
+        L: [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+        M: [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+        Q: [-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+        H: [-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81],
+    };
+
+    function qrRawDataModules(version) {
+        var result = (16 * version + 128) * version + 64;
+        if (version >= 2) {
+            var numAlign = Math.floor(version / 7) + 2;
+            result -= (25 * numAlign - 10) * numAlign - 55;
+            if (version >= 7) result -= 36;
+        }
+        return result;
+    }
+
+    function qrDataCodewords(version, ecc) {
+        return Math.floor(qrRawDataModules(version) / 8) -
+            QR_ECC_CODEWORDS_PER_BLOCK[ecc][version] * QR_ECC_BLOCKS[ecc][version];
+    }
+
+    function qrByteCapacity(version, ecc) {
+        return Math.floor((qrDataCodewords(version, ecc) * 8 - 4 - (version >= 10 ? 16 : 8)) / 8);
+    }
+
+    function qrAlignmentPositions(version) {
+        if (version === 1) return [];
+        var size = version * 4 + 17;
+        var numAlign = Math.floor(version / 7) + 2;
+        var step = version === 32 ? 26 : Math.ceil((version * 4 + 4) / (numAlign * 2 - 2)) * 2;
+        var result = [6];
+        for (var pos = size - 7; result.length < numAlign; pos -= step) result.splice(1, 0, pos);
+        return result;
+    }
+
+    // Smallest version (within maxVersion) holding the UTF-8 bytes at this ECC, or 0.
+    function qrFitVersion(byteLength, ecc, maxVersion) {
+        for (var v = 1; v <= (maxVersion || 40); v++) {
+            if (qrByteCapacity(v, ecc) >= byteLength) return v;
+        }
+        return 0;
+    }
+
+    function qrMaskBit(mask, x, y) {
+        switch (mask) {
+            case 0: return (x + y) % 2 === 0;
+            case 1: return y % 2 === 0;
+            case 2: return x % 3 === 0;
+            case 3: return (x + y) % 3 === 0;
+            case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+            case 5: return x * y % 2 + x * y % 3 === 0;
+            case 6: return (x * y % 2 + x * y % 3) % 2 === 0;
+            default: return ((x + y) % 2 + x * y % 3) % 2 === 0;
+        }
+    }
+
+    // Byte-mode QR. Omitting `mask` selects the lowest-penalty mask.
+    function QrEncode(text, opts) {
+        var VERSION = opts.version;
+        var ECC = opts.ecc;
+        var SIZE = VERSION * 4 + 17;
+        var ALIGNMENT_POSITIONS = qrAlignmentPositions(VERSION);
+        var ERROR_CORRECTION_FORMAT_BITS = QR_ECC_FORMAT_BITS[ECC];
         var BYTE_COUNT_BITS = VERSION >= 10 ? 16 : 8;
-        var DATA_BLOCK_SIZES = [20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21];
-        var DATA_CODEWORDS = DATA_BLOCK_SIZES.reduce(function(sum, count) { return sum + count; }, 0);
-        var ECC_CODEWORDS_PER_BLOCK = 24;
+        var NUM_BLOCKS = QR_ECC_BLOCKS[ECC][VERSION];
+        var ECC_CODEWORDS_PER_BLOCK = QR_ECC_CODEWORDS_PER_BLOCK[ECC][VERSION];
+        var DATA_CODEWORDS = qrDataCodewords(VERSION, ECC);
+        var RAW_CODEWORDS = Math.floor(qrRawDataModules(VERSION) / 8);
+        var SHORT_BLOCK_LEN = Math.floor(RAW_CODEWORDS / NUM_BLOCKS);
+        var NUM_SHORT_BLOCKS = NUM_BLOCKS - RAW_CODEWORDS % NUM_BLOCKS;
+        var DATA_BLOCK_SIZES = [];
+        for (var bi = 0; bi < NUM_BLOCKS; bi++) {
+            DATA_BLOCK_SIZES.push(SHORT_BLOCK_LEN - ECC_CODEWORDS_PER_BLOCK + (bi < NUM_SHORT_BLOCKS ? 0 : 1));
+        }
         var modules = [];
         var functionModules = [];
         for (var y = 0; y < SIZE; y++) {
@@ -123,7 +188,7 @@
                 });
             });
             setFunction(8, 4 * VERSION + 9, true);
-            drawVersionBits();
+            if (VERSION >= 7) drawVersionBits();
             drawFormatBits(0);
         }
 
@@ -264,19 +329,104 @@
                     for (var j = 0; j < 2; j++) {
                         var x = right - j;
                         if (functionModules[y][x]) continue;
-                        var bit = bitIndex < bits.length ? bits[bitIndex++] : 0;
-                        var mask = ((x + y) % 2) === 0;
-                        modules[y][x] = !!(bit ^ (mask ? 1 : 0));
+                        modules[y][x] = !!(bitIndex < bits.length ? bits[bitIndex++] : 0);
                     }
                 }
                 upward = !upward;
             }
-            drawFormatBits(0);
+        }
+
+        function applyMask(mask) {
+            for (var y = 0; y < SIZE; y++) {
+                for (var x = 0; x < SIZE; x++) {
+                    if (!functionModules[y][x] && qrMaskBit(mask, x, y)) modules[y][x] = !modules[y][x];
+                }
+            }
+        }
+
+        function finderLikeRuns(run) {
+            var n = run[1];
+            var core = n > 0 && run[2] === n && run[3] === n * 3 && run[4] === n && run[5] === n;
+            return (core && run[0] >= n * 4 && run[6] >= n ? 1 : 0) +
+                (core && run[6] >= n * 4 && run[0] >= n ? 1 : 0);
+        }
+
+        function penaltyLine(get) {
+            var score = 0;
+            var runColor = false;
+            var runLen = 0;
+            var history = [0, 0, 0, 0, 0, 0, 0];
+            function push(len) {
+                if (history[0] === 0) len += SIZE;
+                history.pop();
+                history.unshift(len);
+            }
+            for (var i = 0; i < SIZE; i++) {
+                if (get(i) === runColor) {
+                    runLen++;
+                    if (runLen === 5) score += 3;
+                    else if (runLen > 5) score++;
+                } else {
+                    push(runLen);
+                    if (!runColor) score += finderLikeRuns(history) * 40;
+                    runColor = get(i);
+                    runLen = 1;
+                }
+            }
+            if (runColor) {
+                push(runLen);
+                runLen = 0;
+            }
+            runLen += SIZE;
+            push(runLen);
+            return score + finderLikeRuns(history) * 40;
+        }
+
+        function penaltyScore() {
+            var score = 0;
+            var dark = 0;
+            for (var y = 0; y < SIZE; y++) {
+                score += penaltyLine(function(i) { return modules[y][i]; });
+                score += penaltyLine(function(i) { return modules[i][y]; });
+            }
+            for (var by = 0; by < SIZE - 1; by++) {
+                for (var bx = 0; bx < SIZE - 1; bx++) {
+                    var c = modules[by][bx];
+                    if (c === modules[by][bx + 1] && c === modules[by + 1][bx] && c === modules[by + 1][bx + 1]) score += 3;
+                }
+            }
+            for (var ry = 0; ry < SIZE; ry++) {
+                for (var rx = 0; rx < SIZE; rx++) if (modules[ry][rx]) dark++;
+            }
+            var total = SIZE * SIZE;
+            score += (Math.ceil(Math.abs(dark * 20 - total * 10) / total) - 1) * 10;
+            return score;
         }
 
         drawFunctionPatterns();
         drawCodewords(encodeCodewords(text));
-        return { size: SIZE, modules: modules };
+        var mask = opts.mask;
+        if (mask === undefined || mask === null) {
+            var best = Infinity;
+            for (var m = 0; m < 8; m++) {
+                applyMask(m);
+                drawFormatBits(m);
+                var penalty = penaltyScore();
+                if (penalty < best) {
+                    best = penalty;
+                    mask = m;
+                }
+                applyMask(m);
+            }
+        }
+        applyMask(mask);
+        drawFormatBits(mask);
+        return { size: SIZE, modules: modules, version: VERSION, ecc: ECC, mask: mask };
+    }
+
+    // Fixed v13-Q, mask 0: the contact card symbol is part of its shared look.
+    function QrContactCard(text) {
+        return QrEncode(text, { version: 13, ecc: 'Q', mask: 0 });
     }
 
     function roundRect(ctx, x, y, w, h, r) {
@@ -395,7 +545,7 @@ z`,
             ctx.translate(cx - size / 2, cy - size / 2);
             ctx.scale(scale, scale);
             ctx.translate(-205, -205);
-            ctx.fillStyle = color || '#D2693B';
+            ctx.fillStyle = color || '#0a0f2e';
             for (var i = 0; i < RATSPEAK_MARK_PATHS.length; i++) {
                 ctx.fill(new Path2D(RATSPEAK_MARK_PATHS[i]));
             }
@@ -411,7 +561,7 @@ z`,
         var h = size * 0.40;
         var x = cx - w / 2;
         var y = cy - h / 2;
-        ctx.strokeStyle = '#D2693B';
+        ctx.strokeStyle = '#0a0f2e';
         ctx.lineWidth = Math.max(3, size * 0.05);
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
@@ -427,34 +577,33 @@ z`,
 
     function drawRatspeakLogo(ctx, cx, cy, size, surface) {
         ctx.save();
-        ctx.shadowColor = 'rgba(42, 37, 34, 0.12)';
+        ctx.shadowColor = 'rgba(10, 15, 46, 0.16)';
         ctx.shadowBlur = size * 0.14;
         ctx.shadowOffsetY = size * 0.035;
         roundRect(ctx, cx - size / 2, cy - size / 2, size, size, size * 0.18);
-        ctx.fillStyle = surface || '#fffaf3';
+        ctx.fillStyle = surface || '#ffffff';
         ctx.fill();
         ctx.shadowColor = 'transparent';
-        ctx.lineWidth = Math.max(2, size * 0.025);
-        ctx.strokeStyle = 'rgba(210, 105, 59, 0.22)';
+        ctx.lineWidth = Math.max(3, size * 0.07);
+        ctx.strokeStyle = '#0a0f2e';
         ctx.stroke();
-        if (!drawOfficialRatspeakMark(ctx, cx, cy, size * 0.84, '#D2693B')) {
-            drawFallbackRatspeakMark(ctx, cx, cy, size * 0.84);
+        if (!drawOfficialRatspeakMark(ctx, cx, cy, size * 0.7, '#0a0f2e')) {
+            drawFallbackRatspeakMark(ctx, cx, cy, size * 0.7);
         }
         ctx.restore();
     }
 
-    function renderQrCanvas(canvas, payload) {
-        var qr = QrContactCard(payload);
-        var quiet = 4;
-        var modules = qr.size + quiet * 2;
-        var pixels = 900;
+    var QR_QUIET_MODULES = 4;
+    var PAPER_QR_EXPORT_PX_PER_MODULE = 8;
+
+    function drawQrSymbol(canvas, qr, pixels, cell, logo, rounded) {
+        var quiet = QR_QUIET_MODULES;
         canvas.width = pixels;
         canvas.height = pixels;
         var ctx = canvas.getContext('2d');
-        var qrSurface = '#fffaf3';
+        var qrSurface = '#ffffff';
         ctx.fillStyle = qrSurface;
         ctx.fillRect(0, 0, pixels, pixels);
-        var cell = pixels / modules;
         var logoSize = pixels * 0.155;
         var logoClearSize = logoSize * 1.18;
         var logoClearMin = (pixels - logoClearSize) / 2;
@@ -470,16 +619,140 @@ z`,
                 if (!qr.modules[y][x]) continue;
                 var px = (x + quiet) * cell;
                 var py = (y + quiet) * cell;
-                if (moduleFallsBehindLogo(px, py)) continue;
+                if (logo && moduleFallsBehindLogo(px, py)) continue;
+                if (!rounded) {
+                    ctx.fillRect(px, py, cell, cell);
+                    continue;
+                }
                 roundRect(ctx, px + cell * 0.08, py + cell * 0.08, cell * 0.84, cell * 0.84, cell * 0.24);
                 ctx.fill();
             }
         }
+        if (!logo) return canvas;
         roundRect(ctx, (pixels - logoClearSize) / 2, (pixels - logoClearSize) / 2, logoClearSize, logoClearSize, logoClearSize * 0.18);
         ctx.fillStyle = qrSurface;
         ctx.fill();
         drawRatspeakLogo(ctx, pixels / 2, pixels / 2, logoSize, qrSurface);
         return canvas;
+    }
+
+    function renderQrCanvas(canvas, payload) {
+        var qr = QrContactCard(payload);
+        var pixels = 900;
+        return drawQrSymbol(canvas, qr, pixels, pixels / (qr.size + QR_QUIET_MODULES * 2), true, true);
+    }
+
+    // The lxma:// code is for other apps' scanners: square modules, no logo,
+    // and the smallest ECC M symbol so modules stay large. Columba encodes at M.
+    function renderLegacyQrCanvas(canvas, payload) {
+        var version = qrFitVersion(textBytes(payload).length, 'M', 40);
+        if (!version) throw new Error('Legacy payload is too large for a QR code');
+        var qr = QrEncode(payload, { version: version, ecc: 'M' });
+        var modules = qr.size + QR_QUIET_MODULES * 2;
+        var cell = Math.floor(900 / modules);
+        return drawQrSymbol(canvas, qr, cell * modules, cell, false, false);
+    }
+
+    // Up to v20 at ECC Q keeps the centre logo; larger payloads use the smallest
+    // ECC L symbol (upstream LXMF), which cannot absorb one. Paper modules are
+    // always square: jsQR (Scan Photo) misreads rounded modules above v10.
+    function paperQrPlan(text) {
+        var length = textBytes(text).length;
+        var version = qrFitVersion(length, 'Q', 20);
+        if (version) return { version: version, ecc: 'Q', logo: true, modules: version * 4 + 17 + QR_QUIET_MODULES * 2 };
+        version = qrFitVersion(length, 'L', 40);
+        if (!version) throw new Error('Paper message is too large for a QR code');
+        return { version: version, ecc: 'L', logo: false, modules: version * 4 + 17 + QR_QUIET_MODULES * 2 };
+    }
+
+    // Integer pixels per module: no fractional cells, so no anti-aliased edges.
+    function renderPaperQrCanvas(canvas, payload, options) {
+        options = options || {};
+        var plan = paperQrPlan(payload);
+        var qr = QrEncode(payload, { version: plan.version, ecc: plan.ecc });
+        var cell = options.pixelsPerModule;
+        if (!cell) {
+            // Whole device pixels per module, shown 1:1: no resampling at any DPR.
+            var cssWidth = options.cssWidth || canvas.clientWidth || 400;
+            var dpr = options.devicePixelRatio || window.devicePixelRatio || 1;
+            cell = Math.max(1, Math.floor(cssWidth * dpr / plan.modules));
+            if (canvas.style) {
+                canvas.style.width = canvas.style.height = (cell * plan.modules / dpr) + 'px';
+            }
+        }
+        drawQrSymbol(canvas, qr, cell * plan.modules, cell, plan.logo, false);
+        return plan;
+    }
+
+    // Morphological closing (dilate dark, then erode) on luminance. jsQR's
+    // finder search needs solid runs, so rounded, gapped modules (contact card,
+    // short paper links) only decode once the gaps between them are filled.
+    function closeQrGaps(rgba, width, height, radius) {
+        var n = width * height;
+        var a = new Uint8ClampedArray(n);
+        var b = new Uint8ClampedArray(n);
+        for (var i = 0, j = 0; i < n; i++, j += 4) {
+            a[i] = (rgba[j] * 299 + rgba[j + 1] * 587 + rgba[j + 2] * 114) / 1000;
+        }
+        function pass(src, dst, horizontal, takeMin) {
+            for (var y = 0; y < height; y++) {
+                for (var x = 0; x < width; x++) {
+                    var best = takeMin ? 255 : 0;
+                    for (var k = -radius; k <= radius; k++) {
+                        var xx = horizontal ? x + k : x;
+                        var yy = horizontal ? y : y + k;
+                        if (xx < 0 || yy < 0 || xx >= width || yy >= height) continue;
+                        var v = src[yy * width + xx];
+                        if (takeMin ? v < best : v > best) best = v;
+                    }
+                    dst[y * width + x] = best;
+                }
+            }
+        }
+        pass(a, b, true, true);
+        pass(b, a, false, true);
+        pass(a, b, true, false);
+        pass(b, a, false, false);
+        var out = new Uint8ClampedArray(n * 4);
+        for (var p = 0, q = 0; p < n; p++, q += 4) {
+            out[q] = out[q + 1] = out[q + 2] = a[p];
+            out[q + 3] = 255;
+        }
+        return out;
+    }
+
+    // Half-size box filter. Large rounded-module exports (the 900px card PNG)
+    // only decode once a module spans a few pixels rather than a dozen.
+    function halveRgba(rgba, width, height) {
+        var w = width >> 1;
+        var h = height >> 1;
+        var out = new Uint8ClampedArray(w * h * 4);
+        for (var y = 0; y < h; y++) {
+            for (var x = 0; x < w; x++) {
+                var o = (y * w + x) * 4;
+                var p = (y * 2 * width + x * 2) * 4;
+                var q = p + width * 4;
+                for (var c = 0; c < 3; c++) {
+                    out[o + c] = (rgba[p + c] + rgba[p + 4 + c] + rgba[q + c] + rgba[q + 4 + c]) >> 2;
+                }
+                out[o + 3] = 255;
+            }
+        }
+        return { data: out, width: w, height: h };
+    }
+
+    function decodeRoundedQr(rgba, width, height) {
+        if (typeof window.jsQR !== 'function') return null;
+        var base = Math.max(1, Math.round(Math.max(width, height) / 900));
+        var radii = [base, base * 2];
+        for (var i = 0; i < radii.length; i++) {
+            var code = window.jsQR(closeQrGaps(rgba, width, height, radii[i]), width, height, { inversionAttempts: 'dontInvert' });
+            if (code && code.data) return code;
+        }
+        if (Math.max(width, height) <= 600) return null;
+        var half = halveRgba(rgba, width, height);
+        var direct = window.jsQR(half.data, half.width, half.height, { inversionAttempts: 'dontInvert' });
+        return direct && direct.data ? direct : decodeRoundedQr(half.data, half.width, half.height);
     }
 
     function canvasBlob(canvas) {
@@ -493,6 +766,17 @@ z`,
 
     function saveQrBlob(blob, fileName, shareTitle) {
         shareTitle = shareTitle || 'Ratspeak Contact Card';
+        // Android's WebView cannot share files; its window hands them to the share sheet.
+        if (window.RatspeakAndroid && typeof window.RatspeakAndroid.shareImage === 'function') {
+            return blob.arrayBuffer().then(function(buf) {
+                var bytes = new Uint8Array(buf);
+                var binary = '';
+                for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+                // The sheet only opened; the user may still back out of it.
+                if (window.RatspeakAndroid.shareImage(fileName, btoa(binary), shareTitle)) return 'share_sheet';
+                throw new Error('Could not open the share sheet');
+            });
+        }
         if (window.File && navigator.canShare && navigator.share) {
             try {
                 var file = new File([blob], fileName, { type: 'image/png' });
@@ -505,7 +789,11 @@ z`,
         return blob.arrayBuffer().then(function(buf) {
             var bytes = new Uint8Array(buf);
             if (typeof saveBytesToUserFile === 'function') {
-                return saveBytesToUserFile(bytes, fileName, 'image/png').then(function() { return 'file'; });
+                return saveBytesToUserFile(bytes, fileName, 'image/png').then(function(result) {
+                    var status = result && result.status;
+                    if (status === 'failed') throw new Error('Couldn\'t save the QR image');
+                    return status === 'cancelled' ? 'cancelled' : 'file';
+                });
             }
             var url = URL.createObjectURL(blob);
             var a = document.createElement('a');
@@ -518,6 +806,12 @@ z`,
             setTimeout(function() { URL.revokeObjectURL(url); }, 60000);
             return 'download';
         });
+    }
+
+    // A sheet still open or a cancelled save dialog has nothing to say yet.
+    function announceQrSave(method) {
+        if (method === 'share') showToast('QR code shared', 'toast-success', 2500);
+        else if (method !== 'share_sheet' && method !== 'cancelled') showToast('QR image saved', 'toast-success', 2500);
     }
 
     function shareQrCanvas(canvas, fileName, shareTitle) {
@@ -539,115 +833,135 @@ z`,
         return shell;
     }
 
-    function showIdentityShareScreen(identityHash) {
-        var built = buildSheet('contact-share-sheet');
+    function showIdentityShareScreen(identityHash, opts) {
+        if (document.querySelector('.contact-card-dialog')) return;
         var closed = false;
         var loadGeneration = 0;
+        var phone = RS.kit.compact();
+        var built = RS.kit.dialog({
+            title: 'Your contact card',
+            className: 'contact-card-dialog',
+            body: '',
+            foot: '<button type="button" class="ui-btn ui-btn--primary" id="contact-share-qr" disabled>' +
+                RS.kit.icon(phone ? 'qr' : 'download') + (phone ? 'Share QR code' : 'Save image') + '</button>',
+            onClose: function() {
+                closed = true;
+                if (opts && typeof opts.onClose === 'function') opts.onClose();
+            }
+        });
+        var body = built.body;
+        var foot = built.foot;
+        var shareButton = built.q('#contact-share-qr');
 
-        function closeShareScreen() {
-            if (closed) return;
-            closed = true;
-            closeSheet(built.overlay, built.sheet);
-        }
-
-        function bindCloseButton() {
-            var closeButton = built.sheet.querySelector('.contact-card-close');
-            if (closeButton) closeButton.addEventListener('click', closeShareScreen);
+        function addressHtml(address) {
+            return '<div class="contact-card-address"><span class="ui-label">LXMF address</span>' +
+                RS.kit.hash.copy(address, { form: 'full', noun: 'LXMF address' }) + '</div>';
         }
 
         function renderLoading() {
-            built.sheet.setAttribute('aria-busy', 'true');
-            built.sheet.innerHTML =
-                '<div class="contact-card-topbar">' +
-                    '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
-                '</div>' +
-                '<div class="contact-share-loading" role="status" aria-live="polite">' +
-                    '<div class="contact-share-loading-qr" aria-hidden="true">' +
-                        '<span class="loading-spinner"></span>' +
-                    '</div>' +
-                    '<div class="contact-share-loading-label">Preparing contact card&hellip;</div>' +
-                '</div>';
-            bindCloseButton();
+            built.dialog.setAttribute('aria-busy', 'true');
+            shareButton.disabled = true;
+            foot.innerHTML = '';
+            foot.appendChild(shareButton);
+            body.innerHTML = '<div class="contact-card"><div class="ui-qr is-loading"><div class="contact-card-loading" role="status">' +
+                '<span class="ui-spin ui-spin--ring" aria-hidden="true"></span>Making your card\u2026</div></div></div>';
         }
 
         function renderError(err, generation) {
             if (closed || generation !== loadGeneration) return;
-            built.sheet.removeAttribute('aria-busy');
-            var message = err && err.message ? err.message : 'Could not build contact card';
-            built.sheet.innerHTML =
-                '<div class="contact-card-topbar">' +
-                    '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
-                '</div>' +
-                '<div class="contact-share-error" role="alert">' +
-                    '<div class="contact-share-error-title">Contact card unavailable</div>' +
-                    '<div class="contact-share-error-message">' + escapeHtml(message) + '</div>' +
-                    '<button class="nr-btn contact-share-retry" type="button">Try again</button>' +
-                '</div>';
-            bindCloseButton();
-            built.sheet.querySelector('.contact-share-retry').addEventListener('click', loadCard);
+            built.dialog.removeAttribute('aria-busy');
+            var address = (typeof activeIdentity === 'function' && activeIdentity() && !identityHash) ? activeIdentity().lxmf_hash : '';
+            if (identityHash && typeof identityByHash === 'function' && identityByHash(identityHash)) address = identityByHash(identityHash).lxmf_hash || '';
+            body.innerHTML = '<div class="ui-notice ui-notice--error" role="alert">' + RS.kit.icon('alert') +
+                '<div class="ui-notice-body"><b>Your card isn\u2019t ready.</b> Ratspeak couldn\u2019t read this identity\u2019s key. Your address still works.</div></div>' +
+                (address ? addressHtml(address) : '');
+            foot.innerHTML = '<button type="button" class="ui-btn ui-btn--primary contact-share-retry">' + RS.kit.icon('refresh') + 'Try again</button>';
+            foot.querySelector('.contact-share-retry').addEventListener('click', loadCard);
+            if (err) RS.diag('warn', '[contact-card] build failed:', err && err.message ? err.message : err);
         }
 
         function renderCard(card, generation) {
             if (closed || generation !== loadGeneration) return;
-            var name = card.display_name || 'Ratspeak Contact';
+            var name = card.display_name || 'Ratspeak contact';
             var fileBase = safeFileBase(name);
-            built.sheet.removeAttribute('aria-busy');
-            built.sheet.innerHTML =
-                '<div class="contact-card-topbar">' +
-                    '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
-                '</div>' +
-                '<div class="contact-share-identity">' +
-                    '<div class="contact-share-avatar">' + (typeof identityAvatar === 'function' ? identityAvatar(card.lxmf_hash, 56) : '') + '</div>' +
-                    '<div class="contact-share-name">' + escapeHtml(name) + '</div>' +
-                    '<div class="contact-share-subtitle">Ratspeak Contact Card</div>' +
-                '</div>' +
-                '<div class="contact-share-qr-shell">' +
-                    '<canvas class="contact-share-qr" aria-label="Ratspeak contact card QR"></canvas>' +
-                '</div>' +
-                '<div class="contact-share-address-block">' +
-                    '<div class="contact-share-address-label">LXMF Address</div>' +
-                    '<div class="contact-share-address mono">' + escapeHtml(card.lxmf_hash || '') + '</div>' +
-                '</div>' +
-                '<div class="contact-share-actions">' +
-                    '<button class="nr-btn contact-share-action" id="contact-copy-address">' + iconSvg('copy') + '<span>Copy</span></button>' +
-                    '<button class="nr-btn contact-share-action" id="contact-share-qr" disabled aria-busy="true">' + iconSvg('qr') + '<span>Share QR</span></button>' +
+            var formats = {
+                ratspeak: {
+                    hint: 'Scans in Ratspeak. Carries your name, address, and key.',
+                    ariaLabel: 'Ratspeak contact card QR for ' + name,
+                    file: fileBase + '-' + CONTACT_QR_FILE
+                },
+                legacy: {
+                    hint: 'For Columba and other Reticulum apps. Address and key only, no name.',
+                    ariaLabel: 'QR for other apps for ' + name,
+                    file: fileBase + '-' + LEGACY_QR_FILE
+                }
+            };
+            var format = 'ratspeak';
+            var drawSequence = 0;
+            built.dialog.removeAttribute('aria-busy');
+            body.innerHTML =
+                '<div class="contact-card">' +
+                    '<div class="contact-card-who">' + RS.kit.avatar(card.lxmf_hash, 48) + '<span class="ui-card-title">' + escapeHtml(name) + '</span></div>' +
+                    '<div class="ui-qr"><canvas class="contact-share-qr" role="img" aria-label="' + escapeHtml(formats.ratspeak.ariaLabel) + '"></canvas></div>' +
+                    '<div class="ui-seg ui-seg--block contact-card-format" role="radiogroup" aria-label="QR format">' +
+                        '<button type="button" role="radio" aria-checked="true" data-format="ratspeak">Ratspeak</button>' +
+                        '<button type="button" role="radio" aria-checked="false" data-format="legacy">Other apps</button>' +
+                    '</div>' +
+                    '<p class="ui-help contact-card-hint">' + escapeHtml(formats.ratspeak.hint) + '</p>' +
+                    addressHtml(card.lxmf_hash || '') +
                 '</div>';
 
-            var canvas = built.sheet.querySelector('canvas');
-            var shareButton = built.sheet.querySelector('#contact-share-qr');
-            bindCloseButton();
-            built.sheet.querySelector('#contact-copy-address').addEventListener('click', function() {
-                copyText(card.lxmf_hash, 'Address');
-            });
-            shareButton.addEventListener('click', function() {
+            var canvas = body.querySelector('canvas');
+            var hint = body.querySelector('.contact-card-hint');
+            var formatButtons = Array.prototype.slice.call(body.querySelectorAll('[data-format]'));
+            shareButton.onclick = function() {
                 canvasBlob(canvas).then(function(blob) {
-                    return saveQrBlob(blob, fileBase + '-' + CONTACT_QR_FILE);
-                }).then(function(method) {
-                    if (method === 'share') showToast('QR code shared', 'toast-success', 2500);
-                    else showToast('QR image saved', 'toast-success', 2500);
-                }).catch(function(err) {
+                    return saveQrBlob(blob, formats[format].file);
+                }).then(announceQrSave).catch(function(err) {
                     showToast(err && err.message ? err.message : 'Could not share QR', 'toast-error', 3000);
                 });
-            });
+            };
 
-            // Let the ready sheet paint before the synchronous QR encoder runs.
+            // Let the ready dialog paint before the synchronous QR encoder runs.
             // Two animation frames guarantee one complete rendering opportunity.
             var nextFrame = window.requestAnimationFrame || function(callback) {
                 return window.setTimeout(callback, 0);
             };
-            nextFrame(function() {
+            function drawCurrentFormat() {
+                var sequence = ++drawSequence;
+                shareButton.disabled = true;
+                shareButton.setAttribute('aria-busy', 'true');
                 nextFrame(function() {
-                    if (closed || generation !== loadGeneration || !canvas.isConnected) return;
-                    try {
-                        renderQrCanvas(canvas, card.payload || '');
-                        shareButton.disabled = false;
-                        shareButton.removeAttribute('aria-busy');
-                    } catch (err) {
-                        shareButton.removeAttribute('aria-busy');
-                        showToast(err && err.message ? err.message : 'Could not render QR', 'toast-error', 3000);
-                    }
+                    nextFrame(function() {
+                        if (closed || generation !== loadGeneration || sequence !== drawSequence || !canvas.isConnected) return;
+                        try {
+                            if (format === 'legacy') renderLegacyQrCanvas(canvas, card.legacy_payload || '');
+                            else renderQrCanvas(canvas, card.payload || '');
+                            shareButton.disabled = false;
+                            shareButton.removeAttribute('aria-busy');
+                        } catch (err) {
+                            shareButton.removeAttribute('aria-busy');
+                            showToast(err && err.message ? err.message : 'Could not render QR', 'toast-error', 3000);
+                        }
+                    });
+                });
+            }
+            function selectFormat(next) {
+                if (next === format || !formats[next]) return;
+                format = next;
+                formatButtons.forEach(function(button) {
+                    button.setAttribute('aria-checked', button.getAttribute('data-format') === format ? 'true' : 'false');
+                });
+                hint.textContent = formats[format].hint;
+                canvas.setAttribute('aria-label', formats[format].ariaLabel);
+                drawCurrentFormat();
+            }
+            formatButtons.forEach(function(button) {
+                button.addEventListener('click', function() {
+                    selectFormat(button.getAttribute('data-format'));
                 });
             });
+            drawCurrentFormat();
         }
 
         function loadCard() {
@@ -661,41 +975,264 @@ z`,
             });
         }
 
-        built.overlay.addEventListener('click', function(e) {
-            if (e.target === built.overlay) closeShareScreen();
-        });
-        built.sheet._ratspeakDismiss = closeShareScreen;
         loadCard();
     }
 
-    function showScannedCardPreview(parent, payload, card, closeAll) {
-        var name = card.display_name || 'Unnamed Contact';
+    function paperFileStamp(date) {
+        function pad(n) { return (n < 10 ? '0' : '') + n; }
+        return date.getFullYear() + pad(date.getMonth() + 1) + pad(date.getDate()) + '-' +
+            pad(date.getHours()) + pad(date.getMinutes());
+    }
+
+    function paperShareFilesSupported() {
+        if (!window.File || !navigator.canShare || !navigator.share) return false;
+        try {
+            return !!navigator.canShare({ files: [new File([], 'ratspeak-paper.png', { type: 'image/png' })] });
+        } catch (_) {
+            return false;
+        }
+    }
+
+    // opts: { recipientHash, recipientName, uri } or { ..., loadUri: () => Promise<uri> }.
+    function showPaperShareScreen(opts) {
+        opts = opts || {};
+        var built = buildSheet('contact-share-sheet paper-share-sheet');
+        var closed = false;
+        var loadGeneration = 0;
+        var name = opts.recipientName || shortValue(opts.recipientHash || '', 8, 4) || 'Recipient';
+        built.sheet.setAttribute('role', 'dialog');
+        built.sheet.setAttribute('aria-modal', 'true');
+        built.sheet.setAttribute('tabindex', '-1');
+
+        function closeShareScreen() {
+            if (closed) return;
+            closed = true;
+            closeSheet(built.overlay, built.sheet, opts.onClose);
+        }
+
+        function bindCloseButton() {
+            var closeButton = built.sheet.querySelector('.contact-card-close');
+            if (closeButton) closeButton.addEventListener('click', closeShareScreen);
+            return closeButton;
+        }
+
+        function renderLoading() {
+            built.sheet.setAttribute('aria-busy', 'true');
+            built.sheet.setAttribute('aria-label', name);
+            built.sheet.innerHTML =
+                '<div class="contact-card-topbar">' +
+                    '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
+                '</div>' +
+                '<div class="contact-share-loading" role="status" aria-live="polite">' +
+                    '<div class="contact-share-loading-qr" aria-hidden="true">' +
+                        '<span class="loading-spinner"></span>' +
+                    '</div>' +
+                    '<div class="contact-share-loading-label">Preparing paper message&hellip;</div>' +
+                '</div>';
+            bindCloseButton();
+        }
+
+        function renderError(err, generation) {
+            if (closed || generation !== loadGeneration) return;
+            built.sheet.removeAttribute('aria-busy');
+            built.sheet.innerHTML =
+                '<div class="contact-card-topbar">' +
+                    '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
+                '</div>' +
+                '<div class="contact-share-error" role="alert">' +
+                    '<div class="contact-share-error-title">Paper message unavailable</div>' +
+                    '<div class="contact-share-error-message">' + escapeHtml(err && err.message ? err.message : 'Couldn\'t load the paper link.') + '</div>' +
+                    '<button class="nr-btn contact-share-retry" type="button">Try again</button>' +
+                '</div>';
+            bindCloseButton();
+            built.sheet.querySelector('.contact-share-retry').addEventListener('click', load);
+        }
+
+        function renderPaper(uri, generation) {
+            if (closed || generation !== loadGeneration) return;
+            var chars = uri.length.toLocaleString('en-US');
+            var canShareFiles = paperShareFilesSupported();
+            var fileName = 'ratspeak-paper-' + safeFileBase(name) + '-' + paperFileStamp(new Date()) + '.png';
+            var nameId = 'paper-share-name-' + generation + '-' + Date.now();
+            built.sheet.removeAttribute('aria-busy');
+            built.sheet.removeAttribute('aria-label');
+            built.sheet.setAttribute('aria-labelledby', nameId);
+            built.sheet.innerHTML =
+                '<div class="contact-card-topbar">' +
+                    '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
+                '</div>' +
+                '<div class="contact-share-identity">' +
+                    '<div class="contact-share-avatar">' + (typeof identityAvatar === 'function' && opts.recipientHash ? identityAvatar(opts.recipientHash, 56) : '') + '</div>' +
+                    '<div class="contact-share-name" id="' + nameId + '">' + escapeHtml(name) + '</div>' +
+                    '<div class="contact-share-subtitle">Ratspeak paper message</div>' +
+                '</div>' +
+                '<div class="contact-share-qr-shell">' +
+                    '<canvas class="contact-share-qr" aria-label="' + escapeHtml('Paper message QR for ' + name) + '"></canvas>' +
+                '</div>' +
+                '<div class="contact-share-subtitle paper-share-helper">' + escapeHtml('Only ' + name + ' can read this.') + '</div>' +
+                '<div class="contact-share-actions' + (canShareFiles ? '' : ' paper-share-actions-single') + '">' +
+                    '<button class="nr-btn contact-share-action" type="button" id="paper-share-save" disabled aria-busy="true">' +
+                        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>' +
+                        '<span>Save</span></button>' +
+                    (canShareFiles
+                        ? '<button class="nr-btn contact-share-action" type="button" id="paper-share-share" disabled aria-busy="true">' + iconSvg('qr') + '<span>Share</span></button>'
+                        : '') +
+                '</div>' +
+                '<div class="contact-share-address-block paper-share-link-block">' +
+                    '<div class="contact-share-address-label">Paper link · ' + chars + ' characters</div>' +
+                    '<div class="paper-share-link-row">' +
+                        '<div class="contact-share-address paper-share-link mono">' + escapeHtml(uri) + '</div>' +
+                        '<button class="nr-btn nr-btn-ghost paper-share-copy" type="button" aria-label="Copy paper link">' + iconSvg('copy') + '</button>' +
+                    '</div>' +
+                '</div>';
+
+            var canvas = built.sheet.querySelector('canvas');
+            var saveButton = built.sheet.querySelector('#paper-share-save');
+            var shareButton = built.sheet.querySelector('#paper-share-share');
+            bindCloseButton();
+            built.sheet.querySelector('.paper-share-copy').addEventListener('click', function() {
+                copyText(uri, 'Paper link');
+            });
+
+            function exportBlob() {
+                var exportCanvas = document.createElement('canvas');
+                renderPaperQrCanvas(exportCanvas, uri, { pixelsPerModule: PAPER_QR_EXPORT_PX_PER_MODULE });
+                return canvasBlob(exportCanvas);
+            }
+
+            saveButton.addEventListener('click', function() {
+                exportBlob().then(function(blob) {
+                    return blob.arrayBuffer();
+                }).then(function(buf) {
+                    if (typeof saveBytesToUserFile !== 'function') throw new Error('Saving isn\'t available in this build');
+                    return saveBytesToUserFile(new Uint8Array(buf), fileName, 'image/png');
+                }).then(function(result) {
+                    if (result && result.status === 'cancelled') return;
+                    if (result && result.status === 'failed') {
+                        showToast('Couldn\'t save the QR image', 'toast-error', 3000);
+                        return;
+                    }
+                    showToast('QR image saved', 'toast-success', 2500);
+                }).catch(function(err) {
+                    if (err && err.cancelled) return;
+                    showToast(err && err.message ? err.message : 'Couldn\'t save the QR image', 'toast-error', 3000);
+                });
+            });
+            if (shareButton) {
+                shareButton.addEventListener('click', function() {
+                    exportBlob().then(function(blob) {
+                        var file = new File([blob], fileName, { type: 'image/png' });
+                        return navigator.share({ files: [file], title: 'Ratspeak paper message' });
+                    }).then(function() {
+                        showToast('QR code shared', 'toast-success', 2500);
+                    }).catch(function(err) {
+                        if (err && err.name === 'AbortError') return;
+                        showToast(err && err.message ? err.message : 'Couldn\'t share the QR code', 'toast-error', 3000);
+                    });
+                });
+            }
+            // Focus the dialog itself: no ring on Close, and Tab still starts there.
+            try { built.sheet.focus({ preventScroll: true }); } catch (_) { built.sheet.focus(); }
+
+            // Let the ready sheet paint before the synchronous QR encoder runs.
+            var nextFrame = window.requestAnimationFrame || function(callback) {
+                return window.setTimeout(callback, 0);
+            };
+            nextFrame(function() {
+                nextFrame(function() {
+                    if (closed || generation !== loadGeneration || !canvas.isConnected) return;
+                    try {
+                        renderPaperQrCanvas(canvas, uri);
+                        [saveButton, shareButton].forEach(function(btn) {
+                            if (!btn) return;
+                            btn.disabled = false;
+                            btn.removeAttribute('aria-busy');
+                        });
+                    } catch (err) {
+                        [saveButton, shareButton].forEach(function(btn) {
+                            if (btn) btn.removeAttribute('aria-busy');
+                        });
+                        showToast(err && err.message ? err.message : 'Couldn\'t draw the QR code', 'toast-error', 3000);
+                    }
+                });
+            });
+        }
+
+        function load() {
+            if (closed) return;
+            var generation = ++loadGeneration;
+            if (opts.uri) {
+                renderPaper(opts.uri, generation);
+                return;
+            }
+            renderLoading();
+            Promise.resolve(typeof opts.loadUri === 'function' ? opts.loadUri() : null).then(function(uri) {
+                if (!uri) throw new Error('Couldn\'t load the paper link.');
+                opts.uri = uri;
+                renderPaper(uri, generation);
+            }).catch(function(err) {
+                renderError(err, generation);
+            });
+        }
+
+        built.overlay.addEventListener('click', function(e) {
+            if (e.target === built.overlay) closeShareScreen();
+        });
+        built.sheet.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                closeShareScreen();
+            }
+        });
+        built.sheet._ratspeakDismiss = closeShareScreen;
+        load();
+        return { close: closeShareScreen };
+    }
+
+    // A found card: who it is, the name to save (editable), and the addresses with copy.
+    function showScannedCardPreview(parent, payload, card, closeAll, built) {
+        var legacy = !!card.legacy;
+        var subtitle = legacy ? 'QR from another app, no name included'
+            : (card.is_device ? 'Device card verified' : 'Contact card verified');
+        var caps = Array.isArray(card.caps) ? card.caps : [];
+        var device = card.is_device ? (caps.indexOf('rsnode') !== -1 ? 'rsNode Repeater' : 'Device') : '';
+        var title = built && built.q('.ui-dialog-title');
+        if (title) title.textContent = 'Add contact';
         parent.innerHTML =
-            '<div class="contact-scan-success">' +
-                '<div class="contact-scan-avatar">' + (typeof identityAvatar === 'function' ? identityAvatar(card.lxmf_hash, 72) : '') + '</div>' +
-                '<div class="contact-scan-name">' + escapeHtml(name) + '</div>' +
-                '<div class="contact-scan-subtitle">Contact card verified</div>' +
-                '<div class="contact-card-detail-list">' +
-                    '<div class="contact-card-detail-row"><span>LXMF Address</span><code>' + escapeHtml(shortValue(card.lxmf_hash, 12, 8)) + '</code></div>' +
-                    '<div class="contact-card-detail-row"><span>Identity Hash</span><code>' + escapeHtml(shortValue(card.identity_hash, 12, 8)) + '</code></div>' +
-                    '<div class="contact-card-detail-row"><span>Public Identity Key</span><code>' + escapeHtml(shortValue(card.public_key, 12, 10)) + '</code></div>' +
-                '</div>' +
-                '<div class="contact-scan-actions">' +
-                    '<button class="nr-btn nr-btn-ghost" id="contact-scan-cancel">Cancel</button>' +
-                    '<button class="nr-btn" id="contact-scan-add">Add</button>' +
-                '</div>' +
-            '</div>';
-        parent.querySelector('#contact-scan-cancel').addEventListener('click', closeAll);
-        parent.querySelector('#contact-scan-add').addEventListener('click', function() {
-            var btn = parent.querySelector('#contact-scan-add');
+            '<div class="qr-scan-card">' + RS.kit.avatar(card.lxmf_hash, 64) +
+                '<span class="ui-status"><span class="ui-dot ui-dot--online" aria-hidden="true"></span>' + escapeHtml(subtitle) + '</span></div>' +
+            '<div class="ui-field"><label class="ui-label" for="contact-scan-name">Name</label>' +
+                '<input class="ui-input" id="contact-scan-name" maxlength="64" autocomplete="off" placeholder="Optional" value="' + escapeHtml(card.display_name || '') + '" aria-describedby="contact-scan-name-help">' +
+                '<p class="ui-help" id="contact-scan-name-help">Only you see this name.</p></div>' +
+            '<dl class="ui-dl">' +
+                (device ? '<dt>Device</dt><dd>' + escapeHtml(device) + '</dd>' : '') +
+                '<dt>LXMF address</dt><dd>' + RS.kit.hash.copy(card.lxmf_hash, { form: 'fit', noun: 'LXMF address' }) + '</dd>' +
+                (card.identity_hash ? '<dt>Identity hash</dt><dd>' + RS.kit.hash.copy(card.identity_hash, { form: 'fit', noun: 'Identity hash' }) + '</dd>' : '') +
+                (card.public_key ? '<dt>Public key</dt><dd>' + RS.kit.hash.copy(card.public_key, { form: 'fit', noun: 'Public key' }) + '</dd>' : '') +
+            '</dl>';
+        var foot = built && built.foot;
+        if (foot) {
+            foot.hidden = false;
+            foot.innerHTML = '<button type="button" class="ui-btn ui-btn--quiet ui-desk-only" id="contact-scan-cancel">Cancel</button>' +
+                '<button type="button" class="ui-btn ui-btn--primary" id="contact-scan-add">Add contact</button>';
+        }
+        var root = foot || parent;
+        root.querySelector('#contact-scan-cancel').addEventListener('click', closeAll);
+        root.querySelector('#contact-scan-add').addEventListener('click', function() {
+            var btn = root.querySelector('#contact-scan-add');
+            var nameInput = parent.querySelector('#contact-scan-name');
+            var name = nameInput ? nameInput.value.trim() : '';
             btn.disabled = true;
-            btn.textContent = 'Adding...';
+            // The host's contact_added event says it, by name.
             RS.invoke('import_contact_card', { payload: payload }).then(function() {
-                showToast('Contact added', 'toast-success', 3000);
+                // The card's own name is saved with it; an edited name replaces it.
+                if (name !== (card.display_name || '')) {
+                    return RS.invokeOrToast('add_contact', { args: { hash: card.lxmf_hash, display_name: name || null } }, 'Could not save the name');
+                }
+            }).then(function() {
                 closeAll();
             }).catch(function(err) {
                 btn.disabled = false;
-                btn.textContent = 'Add';
                 showToast(err && err.message ? err.message : 'Could not add contact', 'toast-error', 3000);
             });
         });
@@ -703,47 +1240,57 @@ z`,
 
     function openContactQrScanner(options) {
         options = options || {};
-        var scannerTitle = options.title || 'Scan Contact QR';
-        var checkingText = options.checkingText || 'Checking contact card...';
-        var invalidText = options.invalidText || 'That QR is not a valid Ratspeak contact card.';
-        var invalidImageText = options.invalidImageText ||
-            'That image does not contain a valid Ratspeak contact QR.';
+        var scannerTitle = options.title || 'Add from QR code';
+        var checkingText = options.checkingText || 'Checking QR\u2026';
+        var invalidText = options.invalidText || 'That QR isn\'t a contact card, paper message, or lxma:// address.';
+        var invalidImageText = options.invalidImageText || invalidText;
+        var invalidPasteText = options.invalidPasteText || options.invalidText ||
+            'That isn\'t a contact card, paper message, or lxma:// address.';
         var emptyImageText = options.emptyImageText ||
-            'No Ratspeak contact QR found in that image.';
+            'No QR code found in that image.';
         var previewCommand = options.previewCommand || 'api_preview_contact_card';
-        var built = buildSheet('contact-scan-sheet');
+        var scanningText = options.scanningText ||
+            (previewCommand === 'api_preview_contact_card' ? 'Looking for a contact card\u2026' : 'Point the camera at a Ratspeak QR.');
         var stream = null;
         var stopped = false;
+        var accepted = false;
+        // One chosen or pasted image, or one pasted link, at a time.
+        var busy = false;
         var liveActive = false;
         var liveStarting = false;
+        var liveGeneration = 0;
         var detecting = false;
         var firstDetectLogged = false;
-        built.sheet.innerHTML =
-            '<div class="contact-card-topbar">' +
-                '<div class="contact-scan-title">' + escapeHtml(scannerTitle) + '</div>' +
-                '<button class="contact-card-close" type="button" aria-label="Close">&times;</button>' +
-            '</div>' +
-            '<div class="contact-scan-body">' +
-                '<div class="contact-scan-camera-wrap">' +
-                    '<video class="contact-scan-video" autoplay muted playsinline></video>' +
-                    '<div class="contact-scan-fallback-label">' + iconSvg('image') + '<span>Scan Photo</span></div>' +
-                    '<div class="contact-scan-frame"></div>' +
-                '</div>' +
-                '<div class="contact-scan-status">Preparing scanner...</div>' +
-                '<div class="contact-scan-picker-actions">' +
-                    '<button class="nr-btn contact-scan-live-btn" type="button" id="contact-scan-live">' + iconSvg('scan') + '<span>Live Scan</span></button>' +
-                    '<button class="nr-btn nr-btn-ghost contact-scan-file-btn" type="button" id="contact-scan-file">' + iconSvg('image') + '<span>Scan Photo</span></button>' +
-                '</div>' +
-                '<input class="contact-scan-file-input" type="file" accept="image/*">' +
-            '</div>';
+        var built = RS.kit.dialog({
+            title: scannerTitle,
+            size: 'md',
+            className: 'qr-scan',
+            body: '<div class="qr-scan-body">' +
+                    '<div class="ui-viewfinder qr-scan-camera" role="img" aria-label="Camera preview"><video class="contact-scan-video" autoplay muted playsinline></video><i></i></div>' +
+                    '<div class="ui-notice ui-notice--warning qr-scan-nocam" hidden>' + RS.kit.icon('alert') +
+                        '<div class="ui-notice-body"><b>The camera isn\u2019t available.</b> Choose a photo of their QR code, or paste the card they sent you.</div></div>' +
+                    '<p class="ui-status qr-scan-status" role="status" aria-live="polite"><span class="ui-spin" aria-hidden="true"></span><span class="t">Preparing the camera\u2026</span></p>' +
+                    '<input class="contact-scan-file-input" type="file" accept="image/*" hidden>' +
+                '</div>',
+            foot: '<button type="button" class="ui-btn ui-btn--quiet" id="contact-scan-live" hidden>' + RS.kit.icon('eye') + 'Use camera</button>' +
+                '<button type="button" class="ui-btn ui-btn--quiet" id="contact-scan-paste" hidden>' + RS.kit.icon('clip') + 'Paste</button>' +
+                '<button type="button" class="ui-btn" id="contact-scan-file">' + RS.kit.icon('image') + 'Choose image</button>',
+            onClose: function() {
+                stop();
+                if (typeof options.onClose === 'function') options.onClose();
+            }
+        });
 
-        var body = built.sheet.querySelector('.contact-scan-body');
-        var status = built.sheet.querySelector('.contact-scan-status');
-        var video = built.sheet.querySelector('video');
-        var cameraWrap = built.sheet.querySelector('.contact-scan-camera-wrap');
-        var fileInput = built.sheet.querySelector('.contact-scan-file-input');
-        var fileButton = built.sheet.querySelector('#contact-scan-file');
-        var liveButton = built.sheet.querySelector('#contact-scan-live');
+        var body = built.q('.qr-scan-body');
+        var statusLine = built.q('.qr-scan-status');
+        var status = statusLine.querySelector('.t');
+        var video = built.q('video');
+        var cameraWrap = built.q('.qr-scan-camera');
+        var noCameraNotice = built.q('.qr-scan-nocam');
+        var fileInput = built.q('.contact-scan-file-input');
+        var fileButton = built.q('#contact-scan-file');
+        var liveButton = built.q('#contact-scan-live');
+        var pasteButton = built.q('#contact-scan-paste');
         var scanCanvas = document.createElement('canvas');
         var scanCtx = null;
         try {
@@ -772,11 +1319,18 @@ z`,
             };
         }
 
+        function releaseStream(s) {
+            if (s && typeof _rsStopMediaStream === 'function') _rsStopMediaStream(s);
+            else if (s && s.getTracks) s.getTracks().forEach(function(t) { try { t.stop(); } catch (_) {} });
+        }
+
         function stopStream() {
+            // A camera start still in flight must not come up over a photo or a paste.
+            liveGeneration++;
+            liveStarting = false;
             liveActive = false;
             detecting = false;
-            if (stream && typeof _rsStopMediaStream === 'function') _rsStopMediaStream(stream);
-            else if (stream && stream.getTracks) stream.getTracks().forEach(function(t) { try { t.stop(); } catch (_) {} });
+            releaseStream(stream);
             stream = null;
             if (video) {
                 try { video.pause(); } catch (_) {}
@@ -787,47 +1341,76 @@ z`,
         function stop() {
             stopped = true;
             stopStream();
+            endPaste();
         }
 
+        // The dialog now shows what was scanned; nothing more is read into it.
+        function accept() {
+            accepted = true;
+            endPaste();
+            if (built.foot && !built.foot.querySelector('#contact-scan-add, [data-scan-keep]')) built.foot.hidden = true;
+        }
+
+        // Every close (the button, Escape, the scrim, native Back) stops the camera first.
         function closeAll() {
             stop();
-            closeSheet(built.overlay, built.sheet);
+            built.close(null);
         }
 
-        // Native Android Back must take the same path as the visible close
-        // controls so an active camera stream is stopped before removal.
-        built.sheet._ratspeakDismiss = closeAll;
-
+        // The viewfinder shows only while the camera runs; the spinner only while it looks.
         function setFallbackReady(ready) {
-            if (!cameraWrap) return;
-            cameraWrap.classList.toggle('fallback-ready', !!ready);
+            if (cameraWrap) cameraWrap.hidden = !!ready;
         }
 
         function setScannerMode(mode) {
             var fallback = mode === 'fallback';
-            built.sheet.classList.toggle('contact-scan-prefers-fallback', fallback);
-            built.sheet.classList.toggle('contact-scan-prefers-live', !fallback);
-            liveButton.classList.toggle('nr-btn-ghost', fallback);
-            fileButton.classList.toggle('nr-btn-ghost', !fallback);
+            statusLine.classList.toggle('is-looking', !fallback);
+            liveButton.hidden = !fallback || liveButton.disabled;
         }
 
+        // No camera here: the notice says so, and a photo or a paste still works.
         function setLiveButtonEnabled(enabled) {
             liveButton.disabled = !enabled;
+            if (!enabled) liveButton.hidden = true;
+            if (noCameraNotice) noCameraNotice.hidden = !!enabled;
         }
 
         function handleScannedPayload(payload, source, invalidMessage, retry) {
             status.textContent = checkingText;
             contactScanDiag('payload_detected', { source: source });
-            return RS.invoke(previewCommand, { payload: payload }).then(function(preview) {
+            var paperUri = String(payload || '').trim();
+            if (/^lxm:\/\//i.test(paperUri) && window.RS.paper) {
+                return RS.paper.preview(paperUri).then(function(preview) {
+                    if (stopped || accepted) return;
+                    stopStream();
+                    RS.paper.renderResult(body, paperUri, preview, { close: closeAll });
+                    accept();
+                }).catch(function(err) {
+                    contactScanDiag('paper_rejected', scanErrorDetail(err));
+                    if (RS.paper.errorCode(err) === 'locked') {
+                        closeAll();
+                        return;
+                    }
+                    status.textContent = RS.paper.errorText(err);
+                    if (typeof retry === 'function') retry();
+                });
+            }
+            var previewing = typeof options.preview === 'function'
+                ? Promise.resolve().then(function() { return options.preview(payload); })
+                : RS.invoke(previewCommand, { payload: payload });
+            return previewing.then(function(preview) {
+                if (stopped || accepted) return;
                 stopStream();
                 if (typeof options.onPreview === 'function') {
-                    options.onPreview(body, payload, preview, closeAll);
+                    options.onPreview(body, payload, preview, closeAll, built);
                 } else {
-                    showScannedCardPreview(body, payload, preview, closeAll);
+                    showScannedCardPreview(body, payload, preview, closeAll, built);
                 }
+                accept();
             }).catch(function(err) {
                 contactScanDiag('payload_rejected', scanErrorDetail(err));
-                status.textContent = invalidMessage || invalidText;
+                var legacyReason = /^lxma:\/\//i.test(paperUri) && err && err.message;
+                status.textContent = legacyReason || invalidMessage || invalidText;
                 if (typeof retry === 'function') retry();
             });
         }
@@ -853,13 +1436,31 @@ z`,
             }
         }
 
+        // Reads the square detectFrame draws on scanCanvas (a bare video frame has no pixels to
+        // read), as Choose image does: contact cards have rounded modules, and above 600px it also
+        // tries half size, for a code held close.
+        function jsQrFrameDetector() {
+            return {
+                maxSide: 640,
+                detect: function(source) {
+                    if (source !== scanCanvas || !scanCtx) return Promise.resolve([]);
+                    var frame = scanCtx.getImageData(0, 0, scanCanvas.width, scanCanvas.height);
+                    var code = window.jsQR(frame.data, frame.width, frame.height, { inversionAttempts: 'dontInvert' }) ||
+                        decodeRoundedQr(frame.data, frame.width, frame.height);
+                    return Promise.resolve(code && code.data ? [{ rawValue: code.data }] : []);
+                },
+            };
+        }
+
         function decodeImageFile(file) {
-            if (!file) return;
+            if (!file || busy) return;
+            busy = true;
+            var release = function() { busy = false; };
             stopStream();
             setFallbackReady(true);
             setScannerMode('fallback');
             setLiveButtonEnabled(true);
-            status.textContent = 'Reading QR image...';
+            status.textContent = 'Reading the image\u2026';
             contactScanDiag('file_selected', {
                 type: file.type || '',
                 size: file.size || 0,
@@ -867,6 +1468,7 @@ z`,
             if (typeof window.jsQR !== 'function') {
                 contactScanDiag('file_decoder_missing');
                 status.textContent = 'QR image scanning is not available in this build.';
+                release();
                 return;
             }
             var img = new Image();
@@ -892,16 +1494,39 @@ z`,
                     ctx.drawImage(img, 0, 0, width, height);
                     var image = ctx.getImageData(0, 0, width, height);
                     var code = window.jsQR(image.data, width, height, { inversionAttempts: 'attemptBoth' });
+                    var finish = function(found) {
+                        if (stopped) return;
+                        if (found && found.data) {
+                            contactScanDiag('file_decode_success', { width: width, height: height });
+                            handleScannedPayload(found.data, 'file', invalidImageText).then(release, release);
+                        } else {
+                            contactScanDiag('file_decode_empty', { width: width, height: height });
+                            status.textContent = emptyImageText;
+                            release();
+                        }
+                    };
                     if (code && code.data) {
-                        contactScanDiag('file_decode_success', { width: width, height: height });
-                        handleScannedPayload(code.data, 'file', invalidImageText);
+                        finish(code);
                     } else {
-                        contactScanDiag('file_decode_empty', { width: width, height: height });
-                        status.textContent = emptyImageText;
+                        // The gap-closing passes take about a second on slow phones; paint first.
+                        status.textContent = checkingText;
+                        var afterPaint = window.requestAnimationFrame || function(callback) { return setTimeout(callback, 16); };
+                        afterPaint(function() {
+                            setTimeout(function() {
+                                try {
+                                    finish(decodeRoundedQr(image.data, width, height));
+                                } catch (retryErr) {
+                                    contactScanDiag('file_decode_failed', scanErrorDetail(retryErr));
+                                    status.textContent = 'Could not read that QR image.';
+                                    release();
+                                }
+                            }, 0);
+                        });
                     }
                 } catch (err) {
                     contactScanDiag('file_decode_failed', scanErrorDetail(err));
                     status.textContent = err && err.message ? err.message : 'Could not read that QR image.';
+                    release();
                 } finally {
                     URL.revokeObjectURL(url);
                 }
@@ -910,8 +1535,115 @@ z`,
                 contactScanDiag('file_image_load_failed');
                 URL.revokeObjectURL(url);
                 status.textContent = 'Could not open that image.';
+                release();
             };
             img.src = url;
+        }
+
+        function showPhotoMode() {
+            stopStream();
+            setFallbackReady(true);
+            setScannerMode('fallback');
+            setLiveButtonEnabled(true);
+        }
+
+        function usePastedText(text) {
+            if (busy) return;
+            var payload = String(text || '').trim();
+            showPhotoMode();
+            contactScanDiag('paste_text', { length: payload.length });
+            if (payload.length > CONTACT_SCAN_MAX_TEXT_CHARS) {
+                status.textContent = invalidPasteText;
+                return;
+            }
+            busy = true;
+            var release = function() { busy = false; };
+            handleScannedPayload(payload, 'paste', invalidPasteText).then(release, release);
+        }
+
+        function usePasted(found) {
+            if (stopped || accepted) return;
+            if (found && found.file) {
+                decodeImageFile(found.file);
+            } else if (found && found.text && found.text.trim()) {
+                usePastedText(found.text);
+            } else if (!busy) {
+                status.textContent = 'No QR image or link on the clipboard.';
+            }
+        }
+
+        function clipboardReadFailed(err) {
+            contactScanDiag('clipboard_read_failed', scanErrorDetail(err));
+            if (!stopped && !accepted && !busy) status.textContent = 'Clipboard access was unavailable. Choose an image instead.';
+        }
+
+        function readClipboardText() {
+            var clipboard = navigator.clipboard;
+            if (!clipboard || typeof clipboard.readText !== 'function') return Promise.resolve(null);
+            return clipboard.readText().then(function(text) { return { text: text }; });
+        }
+
+        function readClipboard() {
+            if (_rsPastesImagesAsNothing()) {
+                return _rsReadNativeClipboardImage().then(function(file) {
+                    return file ? { file: file } : readClipboardText();
+                });
+            }
+            var clipboard = navigator.clipboard;
+            if (!clipboard || typeof clipboard.read !== 'function') return readClipboardText();
+            return clipboard.read().then(function(items) {
+                var textItem = null;
+                for (var i = 0; i < items.length; i++) {
+                    var types = items[i].types || [];
+                    for (var t = 0; t < types.length; t++) {
+                        if (/^image\//.test(types[t])) {
+                            return items[i].getType(types[t]).then(function(blob) { return { file: blob }; });
+                        }
+                        if (types[t] === 'text/plain' && !textItem) textItem = items[i];
+                    }
+                }
+                if (!textItem) return null;
+                return textItem.getType('text/plain').then(function(blob) {
+                    return blob.text();
+                }).then(function(text) { return { text: text }; });
+            });
+        }
+
+        function clipboardReadAvailable() {
+            var clipboard = navigator.clipboard;
+            return _rsPastesImagesAsNothing() ||
+                !!(clipboard && (typeof clipboard.read === 'function' || typeof clipboard.readText === 'function'));
+        }
+
+        // On the document, capturing: a paste goes to whatever has focus, often the composer behind the sheet.
+        function onPaste(e) {
+            if (stopped || accepted || !built.isOpen()) {
+                endPaste();
+                return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            var data = e.clipboardData;
+            var items = (data && data.items) || [];
+            for (var i = 0; i < items.length; i++) {
+                var file = items[i].kind === 'file' ? items[i].getAsFile() : null;
+                if (file) {
+                    usePasted({ file: file });
+                    return;
+                }
+            }
+            var text = data ? data.getData('text/plain') : '';
+            if (!text && _rsPastesImagesAsNothing()) {
+                _rsReadNativeClipboardImage().then(function(nativeFile) {
+                    usePasted({ file: nativeFile });
+                }).catch(clipboardReadFailed);
+                return;
+            }
+            usePasted({ text: text });
+        }
+
+        function endPaste() {
+            document.removeEventListener('paste', onPaste, true);
         }
 
         function startLiveScanner(reason) {
@@ -921,16 +1653,19 @@ z`,
             setFallbackReady(false);
             setScannerMode('live');
             setLiveButtonEnabled(true);
-            status.textContent = 'Opening camera...';
+            status.textContent = 'Opening the camera\u2026';
             contactScanDiag('live_start_requested', { reason: reason || 'manual' });
+            var generation = ++liveGeneration;
 
             nativeQrDetectorAvailable().then(function(available) {
-                if (!available) {
+                if (generation !== liveGeneration) return;
+                // WebKit (iOS, macOS, Linux) has no BarcodeDetector; jsQR reads the frames instead.
+                if (!available && typeof window.jsQR !== 'function') {
                     liveStarting = false;
                     setFallbackReady(true);
                     setScannerMode('fallback');
                     setLiveButtonEnabled(false);
-                    status.textContent = 'Live QR scanning is not available in this WebView. Use Scan Photo.';
+                    status.textContent = '';
                     return;
                 }
                 if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
@@ -938,7 +1673,7 @@ z`,
                     setFallbackReady(true);
                     setScannerMode('fallback');
                     setLiveButtonEnabled(false);
-                    status.textContent = 'Camera access is not available in this WebView. Use Scan Photo.';
+                    status.textContent = '';
                     contactScanDiag('get_user_media_missing');
                     return;
                 }
@@ -949,12 +1684,13 @@ z`,
                 contactScanDiag('permission_request');
                 permission.then(function(granted) {
                     contactScanDiag('permission_result', { granted: !!granted });
+                    if (generation !== liveGeneration) return null;
                     if (!granted) {
                         liveStarting = false;
                         setFallbackReady(true);
                         setScannerMode('fallback');
                         setLiveButtonEnabled(true);
-                        status.textContent = 'Camera permission is required for live scan. You can still use Scan Photo.';
+                        status.textContent = options.cameraDeniedText || 'Ratspeak needs camera access to scan. You can still choose an image.';
                         return null;
                     }
                     var constraints = {
@@ -964,25 +1700,29 @@ z`,
                     contactScanDiag('get_user_media_start', { facingMode: 'environment' });
                     return navigator.mediaDevices.getUserMedia(constraints);
                 }).then(function(s) {
-                    if (!s || stopped) return;
+                    if (!s) return;
+                    if (stopped || generation !== liveGeneration) {
+                        releaseStream(s);
+                        return;
+                    }
                     stream = s;
                     liveStarting = false;
                     liveActive = true;
                     video.srcObject = stream;
-                    status.textContent = 'Point the camera at a Ratspeak QR.';
+                    status.textContent = scanningText;
                     var tracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
                     contactScanDiag('get_user_media_ready', { video_tracks: tracks.length });
                     var detector = null;
                     try {
-                        detector = new BarcodeDetector({ formats: ['qr_code'] });
-                        contactScanDiag('detector_created');
+                        detector = available ? new BarcodeDetector({ formats: ['qr_code'] }) : jsQrFrameDetector();
+                        contactScanDiag('detector_created', { native: !!available });
                     } catch (err) {
                         liveStarting = false;
                         stopStream();
                         setFallbackReady(true);
                         setScannerMode('fallback');
                         setLiveButtonEnabled(false);
-                        status.textContent = 'Live QR scanning is not available in this WebView. Use Scan Photo.';
+                        status.textContent = '';
                         contactScanDiag('detector_create_failed', scanErrorDetail(err));
                         return;
                     }
@@ -1008,7 +1748,7 @@ z`,
                         var side = Math.min(vw, vh);
                         var sx = (vw - side) / 2;
                         var sy = (vh - side) / 2;
-                        var target = Math.round(Math.max(480, Math.min(900, side)));
+                        var target = Math.round(Math.max(480, Math.min(detector.maxSide || 900, side)));
                         if (scanCanvas.width !== target) scanCanvas.width = target;
                         if (scanCanvas.height !== target) scanCanvas.height = target;
                         scanCtx.drawImage(video, sx, sy, side, side, 0, 0, target, target);
@@ -1047,7 +1787,7 @@ z`,
                                 handleScannedPayload(codes[0].rawValue, 'live', invalidText, function() {
                                     setTimeout(function() {
                                         if (!stopped && liveActive) {
-                                            status.textContent = 'Point the camera at a Ratspeak QR.';
+                                            status.textContent = scanningText;
                                             scheduleScan();
                                         }
                                     }, 1200);
@@ -1077,35 +1817,28 @@ z`,
                         contactScanDiag('video_play_failed', scanErrorDetail(err));
                     });
                 }).catch(function(err) {
+                    if (generation !== liveGeneration) return;
                     liveStarting = false;
                     stopStream();
                     setFallbackReady(true);
                     setScannerMode('fallback');
                     setLiveButtonEnabled(true);
                     contactScanDiag('get_user_media_failed', scanErrorDetail(err));
-                    status.textContent = err && err.message ? err.message : 'Could not open camera. Use Scan Photo.';
+                    status.textContent = err && err.message ? err.message : 'Could not open the camera. Choose an image instead.';
                 });
             });
         }
 
-        built.overlay.addEventListener('click', function(e) {
-            if (e.target === built.overlay) closeAll();
-        });
-        built.sheet.querySelector('.contact-card-close').addEventListener('click', closeAll);
-
         function openImageInput(input, message, diagStep) {
             contactScanDiag(diagStep);
-            stopStream();
-            setFallbackReady(true);
-            setScannerMode('fallback');
-            setLiveButtonEnabled(true);
+            showPhotoMode();
             status.textContent = message;
             input.value = '';
             input.click();
         }
 
         fileButton.addEventListener('click', function() {
-            openImageInput(fileInput, 'Choose a QR image.', 'file_picker_open');
+            openImageInput(fileInput, 'Choose an image of the QR code.', 'file_picker_open');
         });
         fileInput.addEventListener('change', function() {
             decodeImageFile(fileInput.files && fileInput.files[0]);
@@ -1113,162 +1846,42 @@ z`,
         liveButton.addEventListener('click', function() {
             startLiveScanner('manual');
         });
+        pasteButton.hidden = !clipboardReadAvailable();
+        pasteButton.addEventListener('click', function() {
+            if (busy) return;
+            pasteButton.disabled = true;
+            contactScanDiag('clipboard_read');
+            var reading;
+            try {
+                reading = readClipboard();
+            } catch (err) {
+                reading = Promise.reject(err);
+            }
+            reading.then(usePasted).catch(clipboardReadFailed).then(function() {
+                pasteButton.disabled = false;
+            });
+        });
+        document.addEventListener('paste', onPaste, true);
 
         var env = getScannerEnvironment();
         contactScanDiag('sheet_open', env || {});
-        if (env && env.platform === 'android' && env.prefer_live_scanner === false) {
+        if (RS.isWeb && RS.isWeb()) {
+            setFallbackReady(true);
+            setScannerMode('fallback');
+            liveButton.hidden = true;
+            status.textContent = 'Choose an image, or paste a QR image or link with your keyboard.';
+        } else if (env && env.platform === 'android' && env.prefer_live_scanner === false) {
             setFallbackReady(true);
             setScannerMode('fallback');
             setLiveButtonEnabled(true);
-            status.textContent = 'Use Scan Photo on this WebView, or try Live Scan.';
+            status.textContent = 'Choose a photo of the QR code, or use the camera.';
         } else {
             setScannerMode('live');
             setLiveButtonEnabled(true);
-            requestAnimationFrame(function() { startLiveScanner('auto'); });
-        }
-    }
-
-    function addContactByAddress() {
-        rsPromptContact({ title: 'Add Contact' }).then(function(result) {
-            if (!result) return;
-            RS.invokeOrToast('add_contact', { args: { hash: result.hash, display_name: result.display_name } }, 'Could not add contact');
-        });
-    }
-
-    function isMobileContactFlow() {
-        if (typeof isMobile === 'function') return isMobile();
-        return window.matchMedia && window.matchMedia('(max-width: 768px)').matches;
-    }
-
-    function closeContactAddDial() {
-        if (!activeContactAddDial) return;
-        var dial = activeContactAddDial;
-        activeContactAddDial = null;
-
-        if (dial.trigger) {
-            dial.trigger.classList.remove('dial-open');
-            dial.trigger.setAttribute('aria-expanded', 'false');
-        }
-        dial.actions.classList.remove('open');
-        dial.scrim.classList.remove('active');
-        document.removeEventListener('keydown', dial.onKey, true);
-
-        setTimeout(function() {
-            if (dial.scrim.parentNode) dial.scrim.remove();
-            if (dial.actions.parentNode) dial.actions.remove();
-        }, 130);
-    }
-
-    function showContactAddDial(trigger, items) {
-        if (!trigger || !items || !items.length) return false;
-        if (activeContactAddDial && activeContactAddDial.trigger === trigger) {
-            closeContactAddDial();
-            return true;
-        }
-        closeContactAddDial();
-
-        var scrim = document.createElement('div');
-        scrim.className = 'fab-dial-scrim contact-add-dial-scrim';
-        scrim.addEventListener('mousedown', function(e) { e.preventDefault(); });
-        scrim.addEventListener('touchstart', function(e) { e.preventDefault(); }, { passive: false });
-        scrim.addEventListener('touchend', function(e) { e.preventDefault(); closeContactAddDial(); });
-        scrim.addEventListener('click', closeContactAddDial);
-
-        var actions = document.createElement('div');
-        actions.className = 'fab-dial-actions contact-add-dial-actions';
-        actions.setAttribute('role', 'menu');
-
-        items.forEach(function(item) {
-            var row = document.createElement('div');
-            row.className = 'fab-dial-item';
-            row.setAttribute('role', 'menuitem');
-
-            var label = document.createElement('span');
-            label.className = 'fab-dial-label';
-            label.textContent = item.label;
-
-            var btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'fab-dial-btn';
-            btn.setAttribute('aria-label', item.label);
-            btn.innerHTML = item.icon || '';
-
-            var activated = false;
-            function activate(e) {
-                if (activated) return;
-                activated = true;
-                if (e) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                }
-                if (typeof haptic === 'function') haptic('selection');
-                closeContactAddDial();
-                if (typeof item.onSelect === 'function') setTimeout(item.onSelect, 0);
-            }
-
-            row.addEventListener('mousedown', function(e) { e.preventDefault(); });
-            row.addEventListener('touchstart', function(e) { e.preventDefault(); }, { passive: false });
-            row.addEventListener('touchend', function(e) {
-                var t = (e.changedTouches && e.changedTouches[0]) || null;
-                if (t) {
-                    var hit = document.elementFromPoint(t.clientX, t.clientY);
-                    if (hit !== row && !row.contains(hit)) return;
-                }
-                activate(e);
+            var openedAt = liveGeneration;
+            requestAnimationFrame(function() {
+                if (liveGeneration === openedAt) startLiveScanner('auto');
             });
-            row.addEventListener('click', activate);
-
-            row.appendChild(label);
-            row.appendChild(btn);
-            actions.appendChild(row);
-        });
-
-        function onKey(e) {
-            if (e.key === 'Escape') {
-                e.stopPropagation();
-                closeContactAddDial();
-            }
-        }
-
-        document.body.appendChild(scrim);
-        document.body.appendChild(actions);
-        activeContactAddDial = {
-            trigger: trigger,
-            scrim: scrim,
-            actions: actions,
-            onKey: onKey,
-        };
-        document.addEventListener('keydown', onKey, true);
-
-        trigger.classList.add('dial-open');
-        trigger.setAttribute('aria-expanded', 'true');
-        requestAnimationFrame(function() {
-            scrim.classList.add('active');
-            actions.classList.add('open');
-        });
-        return true;
-    }
-
-    function openContactAddOptions(trigger) {
-        var items = [
-            {
-                label: 'Address',
-                icon: iconSvg('address'),
-                onSelect: addContactByAddress,
-            },
-            {
-                label: 'QR',
-                icon: iconSvg('qr'),
-                onSelect: openContactQrScanner,
-            },
-        ];
-        if (isMobileContactFlow() && showContactAddDial(trigger, items)) {
-            return;
-        }
-        if (typeof actionPopover === 'function') {
-            actionPopover(trigger, items, { mobileSheet: false });
-        } else {
-            addContactByAddress();
         }
     }
 
@@ -1277,15 +1890,23 @@ z`,
         shareQrCanvas: shareQrCanvas,
         openIdentityShareScreen: showIdentityShareScreen,
         openContactQrScanner: openContactQrScanner,
-        openContactAddOptions: openContactAddOptions,
     };
     window.RS.qr = {
+        openPaperShare: showPaperShareScreen,
         renderCanvas: renderQrCanvas,
+        renderLegacyCanvas: renderLegacyQrCanvas,
+        renderPaperCanvas: renderPaperQrCanvas,
+        paperPlan: paperQrPlan,
+        encode: QrEncode,
+        decodeImageData: function(rgba, width, height) {
+            var code = window.jsQR(rgba, width, height, { inversionAttempts: 'attemptBoth' });
+            return code && code.data ? code : decodeRoundedQr(rgba, width, height);
+        },
+        byteCapacity: qrByteCapacity,
         shareCanvas: shareQrCanvas,
+        announceSave: announceQrSave,
         openScanner: openContactQrScanner,
     };
-    window.closeContactAddDial = closeContactAddDial;
     window.openIdentityShareScreen = showIdentityShareScreen;
-    window.openContactAddOptions = openContactAddOptions;
     window.openContactQrScanner = openContactQrScanner;
 })();

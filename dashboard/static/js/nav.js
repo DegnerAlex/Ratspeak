@@ -11,59 +11,55 @@ function setMessageUnreadSource(source, count) {
     count = Math.floor(count);
     _messageUnreadSources[source] = count;
 
-    var directDot = document.getElementById('nav-unread-dot');
-    if (directDot) directDot.style.display = _messageUnreadSources.direct > 0 ? '' : 'none';
-    var channelsDot = document.getElementById('nav-channels-unread');
-    if (channelsDot) channelsDot.style.display = _messageUnreadSources.channels > 0 ? '' : 'none';
-    var bottomDot = document.getElementById('bb-unread');
-    if (bottomDot) {
-        bottomDot.style.display = _messageUnreadSources.direct > 0 ? '' : 'none';
-        if (bottomDot.parentElement) {
-            bottomDot.parentElement.setAttribute(
-                'aria-label',
-                'Messages' + (_messageUnreadSources.direct > 0
-                    ? ', ' + _messageUnreadSources.direct + ' unread'
-                    : '')
-            );
-        }
-    }
-    var bottomChannelsDot = document.getElementById('bb-channels-unread');
-    if (bottomChannelsDot) {
-        bottomChannelsDot.style.display = _messageUnreadSources.channels > 0 ? '' : 'none';
-        if (bottomChannelsDot.parentElement) {
-            bottomChannelsDot.parentElement.setAttribute(
-                'aria-label',
-                'Channels' + (_messageUnreadSources.channels > 0
-                    ? ', ' + _messageUnreadSources.channels + ' unread'
-                    : '')
-            );
-        }
-    }
+    var direct = _messageUnreadSources.direct;
+    var channels = _messageUnreadSources.channels;
+    ['nav-unread-dot', 'bb-unread'].forEach(function(id) {
+        var dot = document.getElementById(id);
+        if (dot) dot.hidden = direct <= 0;
+    });
+    ['nav-channels-unread', 'bb-channels-unread'].forEach(function(id) {
+        var dot = document.getElementById(id);
+        if (dot) dot.hidden = channels <= 0;
+    });
+    var directTab = document.querySelector('#bottom-bar .ui-tab[data-view="message"]');
+    if (directTab) directTab.setAttribute('aria-label', 'Messages' + (direct > 0 ? ', ' + direct + ' unread' : ''));
+    var channelsTab = document.querySelector('#bottom-bar .ui-tab[data-view="channels"]');
+    if (channelsTab) channelsTab.setAttribute('aria-label', 'Channels' + (channels > 0 ? ', ' + channels + ' unread' : ''));
+    _syncUnreadBadge(direct + channels);
+}
+
+// The app icon carries what the dots count (macOS Dock, Linux launchers); sent only when it changes.
+var _unreadBadgeSent = null;
+function _syncUnreadBadge(count) {
+    if (!window.__RATSPEAK_DESKTOP__ || count === _unreadBadgeSent || !window.RS || !RS.invoke) return;
+    _unreadBadgeSent = count;
+    Promise.resolve(RS.invoke('set_unread_badge', { count: count })).catch(function() { _unreadBadgeSent = null; });
 }
 window.setMessageUnreadSource = setMessageUnreadSource;
-var VIEWS = ['dashboard', 'message', 'channels', 'contacts', 'identity', 'peers', 'network', 'games', 'settings'];
+// Activity lives in Ratspeak Core.
+var VIEWS = ['dashboard', 'message', 'channels', 'calls', 'contacts', 'identity', 'peers', 'games', 'settings'];
 
-// Tab-bar destinations use replaceState; MORE_VIEWS live under the hamburger.
-var TAB_VIEWS = ['peers', 'message', 'channels', 'contacts', 'identity', 'network', 'games', 'settings'];
+// Tab-bar destinations use replaceState; MORE_VIEWS open from the Menu tab's sheet.
+var TAB_VIEWS = ['peers', 'message', 'channels', 'calls', 'contacts', 'identity', 'games', 'settings'];
 var PRIMARY_TAB_VIEWS = ['peers', 'message', 'channels'];
-var MORE_VIEWS = ['contacts', 'identity', 'network', 'games', 'settings'];
-var MOBILE_TAB_SLOTS = ['peers', 'message', 'channels', 'more'];
-var DEFAULT_MORE_VIEW = 'identity';
-var _lastMoreView = DEFAULT_MORE_VIEW;
+var MORE_VIEWS = ['calls', 'contacts', 'identity', 'games', 'settings'];
+var MOBILE_TAB_SLOTS = ['peers', 'message', 'channels'];
 var _lastPrimaryView = 'peers';
 try {
-    var _savedMoreView = localStorage.getItem('ratspeak_more_view');
-    if (MORE_VIEWS.indexOf(_savedMoreView) !== -1) _lastMoreView = _savedMoreView;
     var _savedPrimaryView = localStorage.getItem('ratspeak_last_primary_view');
     if (PRIMARY_TAB_VIEWS.indexOf(_savedPrimaryView) !== -1) _lastPrimaryView = _savedPrimaryView;
 } catch(e) {}
 
 function _mobileTabSlot(viewId) {
-    return MORE_VIEWS.indexOf(viewId) !== -1 ? 'more' : viewId;
+    return MORE_VIEWS.indexOf(viewId) !== -1 ? 'menu' : viewId;
 }
 
-function _viewForMobileTabSlot(slot) {
-    return slot === 'more' ? (_lastMoreView || DEFAULT_MORE_VIEW) : slot;
+// The tabs a swipe moves between (the Menu tab opens a sheet).
+function _mobileTabSlots() {
+    return MOBILE_TAB_SLOTS.filter(function(view) {
+        var tab = document.querySelector('#bottom-bar .ui-tab[data-view="' + view + '"]');
+        return !!tab && !tab.hidden;
+    });
 }
 
 function _rememberPrimaryView(viewId) {
@@ -77,16 +73,76 @@ function _lastPrimaryTabView() {
     return 'peers';
 }
 
+// A view that is a list and a detail on a phone: Back closes the detail before leaving the view.
+// Level: { pane, active(), close(), capture() -> token, restore(token), reset() }.
+var VIEW_DETAIL_LEVELS = {
+    settings: {
+        pane: '#view-settings .settings-detail-pane',
+        active: function() { return typeof isSettingsMobileDetailActive === 'function' && isSettingsMobileDetailActive(); },
+        close: function() { if (typeof showSettingsMobileSectionIndex === 'function') showSettingsMobileSectionIndex(); },
+        capture: function() { return typeof _settingsShownPanelId === 'string' && _settingsShownPanelId ? _settingsShownPanelId : null; },
+        restore: function(panelId) {
+            if (typeof selectSettingsSection === 'function') selectSettingsSection(panelId, { showMobileDetail: true, skipStore: true });
+        },
+        reset: function() { if (typeof showSettingsMobileSectionIndex === 'function') showSettingsMobileSectionIndex({ restoreFocus: false }); }
+    }
+};
+
+function _activeViewDetail() {
+    var level = VIEW_DETAIL_LEVELS[currentView];
+    return level && level.active() ? level : null;
+}
+
+function _viewDetailSwipeActive() {
+    return !!_activeViewDetail();
+}
+
+// Where each More destination was opened from, so Back returns there rather than to the last tab.
+var _viewTrail = [];
+var _viewTrailStarted = false;
+var VIEW_TRAIL_MAX = 12;
+
+function _recordViewTrail(fromView, toView, opts) {
+    // The first switch is the landing, not a visit.
+    if (!_viewTrailStarted) { _viewTrailStarted = true; return; }
+    if (MORE_VIEWS.indexOf(toView) === -1) { _viewTrail = []; return; }
+    for (var i = 0; i < _viewTrail.length; i++) {
+        if (_viewTrail[i].view === toView) { _viewTrail.length = i; return; }
+    }
+    if (opts.back || fromView === toView) return;
+    var level = VIEW_DETAIL_LEVELS[fromView];
+    _viewTrail.push({ view: fromView, detail: level && level.active() ? level.capture() : null });
+    if (_viewTrail.length > VIEW_TRAIL_MAX) _viewTrail.shift();
+}
+
+// A visit opens a view at its list; Back reopens the detail it was left on.
+function _prepareViewDetail(viewId, opts) {
+    var level = VIEW_DETAIL_LEVELS[viewId];
+    _pendingDetailRestore = null;
+    if (!level) return;
+    if (opts.back && opts.detail != null) {
+        level.restore(opts.detail);
+        _pendingDetailRestore = { view: viewId, detail: opts.detail };
+    } else {
+        level.reset();
+    }
+}
+
 // Legacy hashes that predate the current view names.
 var VIEW_ALIASES = {
     'eventlog': 'dashboard',
-    'propagation': 'network'
+    // Profile is the identity view's name; its id stays.
+    'profile': 'identity',
+    // The Network tab went to the status component.
+    'network': 'peers'
 };
 
 function _normalizeViewId(viewId) {
     var normalized = String(viewId || '').replace(/^#/, '');
     if (VIEW_ALIASES[normalized]) normalized = VIEW_ALIASES[normalized];
-    return VIEWS.indexOf(normalized) !== -1 ? normalized : null;
+    if (VIEWS.indexOf(normalized) === -1) return null;
+    // A destination whose screen is not in this build is not a destination.
+    return document.getElementById('view-' + normalized) ? normalized : null;
 }
 
 function _viewForNavigationSurface(viewId) {
@@ -126,7 +182,7 @@ if (window.matchMedia) {
 
 function _mobileBlockingOverlayOpen() {
     return !!document.querySelector(
-        '.bottom-sheet.open, .bottom-sheet-overlay.active, ' +
+        '.bottom-sheet.open, .bottom-sheet-overlay.active, .ui-modal:not([hidden]), .ui-pop, ' +
         '.modal-overlay.active, .game-modal-overlay, .block-list-overlay, ' +
         '#rs-image-viewer.open, .action-popover.open, ' +
         '[class*="-scrim"].active, .channels-layout.members-open'
@@ -150,16 +206,40 @@ window.RS = window.RS || {};
 window.RS.blockMobileNavigation = blockMobileNavigation;
 window.RS.isMobileNavigationBlocked = _isMobileNavigationBlocked;
 
-var HAPTICS_STORAGE_KEY = 'rs-haptics-enabled';
+// One vibration setting for every app, stored in the host; this mirrors it.
+var _hapticsEnabled = false;
 
 function getHapticsEnabled() {
-    try { return localStorage.getItem(HAPTICS_STORAGE_KEY) === '1'; } catch(e) {}
-    return false;
+    return _hapticsEnabled;
+}
+
+function adoptHapticsEnabled(enabled) {
+    _hapticsEnabled = enabled === true;
 }
 
 function setHapticsEnabled(enabled) {
-    try { localStorage.setItem(HAPTICS_STORAGE_KEY, enabled ? '1' : '0'); } catch(e) {}
+    _hapticsEnabled = !!enabled;
+    return RS.invoke('set_haptics_enabled', { enabled: _hapticsEnabled }).catch(function() {});
 }
+
+// Ratspeak 1.x kept the choice in this window's storage; hand it to the host once.
+(function adoptLegacyHapticsChoice() {
+    var key = 'rs-haptics-enabled';
+    var legacy = null;
+    try { legacy = localStorage.getItem(key); } catch (e) {}
+    if (legacy === null) return;
+    function forget() {
+        try { localStorage.removeItem(key); } catch (e) {}
+    }
+    if (legacy !== '1') {
+        forget();
+        return;
+    }
+    RS.invoke('set_haptics_enabled', { enabled: true }).then(function() {
+        adoptHapticsEnabled(true);
+        forget();
+    }, function() {});
+})();
 
 window.RS.haptics = window.RS.haptics || {};
 window.RS.haptics.isEnabled = getHapticsEnabled;
@@ -319,6 +399,21 @@ function _animateViewSwitch(oldView, newView, transitionType) {
     setTimeout(cleanup, 350);
 }
 
+// One selected look: the fill on the sidebar item (and you, on Identity); the accent tab on a phone.
+// A Menu destination makes the Menu tab current, and its row in the sheet.
+function _markNavigation(viewId) {
+    var mobileSlot = _mobileTabSlot(viewId);
+    document.querySelectorAll('#sidebar .ui-nav-item[data-view], #bottom-sheet [data-view]').forEach(function(item) {
+        if (item.dataset.view === viewId) item.setAttribute('aria-current', 'page');
+        else item.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('#bottom-bar .ui-tab').forEach(function(tab) {
+        var slot = tab.classList.contains('shell-tab-menu') ? 'menu' : tab.dataset.view;
+        if (slot === mobileSlot) tab.setAttribute('aria-current', 'page');
+        else tab.removeAttribute('aria-current');
+    });
+}
+
 function switchView(viewId, opts) {
     viewId = _viewForNavigationSurface(viewId) ||
         (typeof appLandingView === 'function' ? appLandingView() : 'dashboard');
@@ -342,9 +437,12 @@ function switchView(viewId, opts) {
         }
     }
 
-    if (_navInitialLoad) {
+    if (_navInitialLoad || transitionType === 'none') {
         transitionType = null;
     }
+
+    _recordViewTrail(previousView, viewId, opts);
+    _prepareViewDetail(viewId, opts);
 
     VIEWS.forEach(function(v) {
         var el = document.getElementById('view-' + v);
@@ -361,33 +459,8 @@ function switchView(viewId, opts) {
         if (newEl) newEl.classList.add('active');
     }
 
-    document.querySelectorAll('.nav-item').forEach(function(item) {
-        item.classList.remove('active');
-        if (item.dataset.view === viewId) item.classList.add('active');
-    });
-    var isMoreView = MORE_VIEWS.indexOf(viewId) !== -1;
-    if (isMoreView) {
-        _lastMoreView = viewId;
-        try { localStorage.setItem('ratspeak_more_view', viewId); } catch(e) {}
-    }
+    _markNavigation(viewId);
     _rememberPrimaryView(viewId);
-    var mobileSlot = _mobileTabSlot(viewId);
-    document.querySelectorAll('.bottom-bar-item').forEach(function(item) {
-        var selected = item.dataset.view === mobileSlot;
-        item.classList.toggle('active', selected);
-        if (selected) item.setAttribute('aria-current', 'page');
-        else item.removeAttribute('aria-current');
-    });
-    var hamburger = document.getElementById('bottom-bar-hamburger');
-    if (hamburger) {
-        hamburger.classList.toggle('active', isMoreView);
-        if (isMoreView) hamburger.setAttribute('aria-current', 'page');
-        else hamburger.removeAttribute('aria-current');
-    }
-    document.querySelectorAll('#bottom-sheet .bottom-sheet-item[data-view]').forEach(function(item) {
-        item.classList.remove('active');
-        if (item.dataset.view === viewId) item.classList.add('active');
-    });
 
     // Dismiss keyboard so new view doesn't inherit stale focus/viewport.
     var active = document.activeElement;
@@ -395,22 +468,13 @@ function switchView(viewId, opts) {
         active.blur();
     }
 
-    ['peers-search', 'contacts-search'].forEach(function(id) {
+    ['peers-search', 'contacts-search', 'msg-search-input', 'calls-search'].forEach(function(id) {
         var el = document.getElementById(id);
         if (el && el.value) {
             el.value = '';
             el.dispatchEvent(new Event('input'));
         }
     });
-    var msgSearch = document.getElementById('msg-search-input');
-    if (msgSearch && msgSearch.value) {
-        msgSearch.value = '';
-        var sr = document.getElementById('msg-search-results');
-        var cl = document.getElementById('lxmf-conversations-list');
-        if (sr) sr.style.display = 'none';
-        if (cl) cl.style.display = '';
-    }
-
     if (previousView === 'message' && viewId !== 'message') {
         if (typeof _removeGhostRow === 'function') _removeGhostRow();
         if (typeof window._closeFabDial === 'function') window._closeFabDial();
@@ -431,6 +495,8 @@ function switchView(viewId, opts) {
     }
 
     currentView = viewId;
+    // The sidebar's call card hides on Calls and over a conversation; it follows the view.
+    if (typeof renderVoiceUi === 'function') renderVoiceUi();
 
     if (!opts.skipHistory) {
         var historyMethod = 'replaceState';
@@ -460,60 +526,51 @@ function switchView(viewId, opts) {
     }
 }
 
+// `dirty`: the view's layout changed while hidden, so it re-measures on entry.
 var VIEW_LIFECYCLE = {
-    dashboard: function() {
-        if (typeof _connectionsThrottleTimer !== 'undefined' && _connectionsThrottleTimer) clearTimeout(_connectionsThrottleTimer);
-        if (typeof _connectionsRenderScheduled !== 'undefined') _connectionsRenderScheduled = false;
-        if (typeof _connectionsThrottleTimer !== 'undefined') _connectionsThrottleTimer = null;
-        requestAnimationFrame(function() {
-            if (typeof refreshConnectionsTable === 'function') refreshConnectionsTable();
-        });
+    dashboard: function(dirty) {
         if (typeof renderDashboardRecentMessages === 'function') renderDashboardRecentMessages();
-        if (typeof renderDashboardSummaries === 'function' && typeof lastStats !== 'undefined' && lastStats) renderDashboardSummaries(lastStats);
-    },
-
-    network: function() {
-        requestAnimationFrame(function() {
-            if (typeof lastStats !== 'undefined' && lastStats) {
-                if (typeof renderNetworkOverview === 'function') renderNetworkOverview(lastStats);
-                if (typeof renderNetworkPulse === 'function') renderNetworkPulse(lastStats);
-            }
-            if (typeof loadSettingsInterfacesWithRetry === 'function') loadSettingsInterfacesWithRetry(1);
-        });
-        if (typeof loadIdentities === 'function') loadIdentities();
-        if (typeof renderMergedConnections === 'function') renderMergedConnections();
-        if (typeof renderNetworkContactList === 'function') renderNetworkContactList();
-        if (typeof renderPropagationStatus === 'function') renderPropagationStatus('net-propagation-status');
+        if (typeof loadConversations === 'function') loadConversations();
+        if (typeof renderDashboardSummaries === 'function' && typeof lastReach !== 'undefined' && lastReach) renderDashboardSummaries(lastReach);
     },
 
     settings: function() {
         if (typeof initThemeToggle === 'function') initThemeToggle();
         if (typeof initHapticsToggle === 'function') initHapticsToggle();
+        if (typeof initPaperMessagesToggle === 'function') initPaperMessagesToggle();
         if (typeof initSettingsSectionNav === 'function') initSettingsSectionNav();
-        // Settings is opened through switchView(), not openSettings(). Bind
-        // backend-backed controls from the real navigation lifecycle so a
-        // native radio change cannot look selected without being persisted.
-        if (typeof initChannelHostingToggle === 'function') initChannelHostingToggle();
-        if (typeof initDeveloperModeToggle === 'function') initDeveloperModeToggle();
+        // Settings is opened through switchView(). Bind backend-backed
+        // controls from the real navigation lifecycle so a native radio change
+        // cannot look selected without being persisted.
         if (typeof initWindowDecorationsToggle === 'function') initWindowDecorationsToggle();
+        if (typeof initLoginItemToggle === 'function') initLoginItemToggle();
+        if (typeof initTrayIconToggle === 'function') initTrayIconToggle();
+        if (typeof initCloseButtonToggle === 'function') initCloseButtonToggle();
+        if (typeof initFirstRunSettings === 'function') initFirstRunSettings();
+        if (typeof renderSettingsNetStatus === 'function') renderSettingsNetStatus();
     },
 
     identity: function() {
         if (typeof loadIdentities === 'function') loadIdentities();
     },
 
+    calls: function() {
+        if (RS.calls) RS.calls.enter();
+    },
+
     games: function() {
         if (typeof gamesTabLoad === 'function') gamesTabLoad();
     },
 
-    peers: function() {
+    peers: function(dirty) {
+        if (dirty && typeof _invalidatePeerRowMetrics === 'function') _invalidatePeerRowMetrics();
         if (typeof initPeersView === 'function') requestAnimationFrame(initPeersView);
     },
 
     message: function() {
         // Cache-first; only re-fetch on stuck error state or empty initial load.
         var _convList = document.getElementById('lxmf-conversations-list');
-        var _convStuck = _convList && (_convList.textContent || '').indexOf('Couldn') !== -1;
+        var _convStuck = _convList && !!_convList.querySelector('[data-list-state="error"]');
         if (_convStuck && typeof loadConversationsForce === 'function') {
             loadConversationsForce();
         } else if (typeof lxmfConversations !== 'undefined' && lxmfConversations.length > 0) {
@@ -524,9 +581,6 @@ var VIEW_LIFECYCLE = {
                    && typeof loadConversations === 'function') {
             loadConversations();
         }
-        if (typeof renderMsgProfileStrip === 'function') requestAnimationFrame(renderMsgProfileStrip);
-        // Heal renders skipped while this view was hidden.
-        if (typeof renderContactList === 'function') renderContactList();
     },
 
     channels: function() {
@@ -543,27 +597,34 @@ var VIEW_LIFECYCLE = {
     },
 
     contacts: function() {
-        if (typeof renderStandaloneContactList === 'function') renderStandaloneContactList();
-        // Re-fetch if contacts_update event was missed.
-        if (typeof lxmfContacts !== 'undefined' && lxmfContacts.length === 0) {
-            RS.invoke('api_contacts').then(function(data) {
-                if (Array.isArray(data) && data.length > 0) {
-                    lxmfContacts = (typeof normalizeContactList === 'function') ? normalizeContactList(data) : data;
-                    if (typeof renderStandaloneContactList === 'function') renderStandaloneContactList();
-                    if (typeof renderContactList === 'function') renderContactList();
-                }
-            }).catch(function() {});
-        }
+        if (typeof contactsViewActivated === 'function') contactsViewActivated();
     }
 };
 
 function _fireViewLifecycle(viewId) {
+    var dirty = !!_viewDirty[viewId];
     clearViewDirty(viewId);
     var handler = VIEW_LIFECYCLE[viewId];
-    if (handler) handler();
+    if (handler) handler(dirty);
+    _restorePendingDetail(viewId);
+    if (typeof _firstRunViewChanged === 'function') _firstRunViewChanged();
+}
+
+// Settings' lifecycle reopens its index; a detail restored by Back wins.
+var _pendingDetailRestore = null;
+
+function _restorePendingDetail(viewId) {
+    if (!_pendingDetailRestore || _pendingDetailRestore.view !== viewId) return;
+    var pending = _pendingDetailRestore;
+    _pendingDetailRestore = null;
+    VIEW_DETAIL_LEVELS[viewId].restore(pending.detail);
 }
 
 function _closeOpenBottomSheet() {
+    if (window.RS && RS.kit && RS.kit.closeMenu && document.querySelector('.ui-pop:not(.msg-menu)')) {
+        RS.kit.closeMenu();
+        return true;
+    }
     var openSheets = document.querySelectorAll('.rs-sheet-shell.open, .bottom-sheet.open');
     if (openSheets.length) {
         var topSheet = openSheets[openSheets.length - 1];
@@ -572,27 +633,9 @@ function _closeOpenBottomSheet() {
             return true;
         }
     }
-    var sheet = document.getElementById('bottom-sheet');
-    if (!sheet || !sheet.classList.contains('open')) return false;
-    sheet.classList.remove('open');
-    var sheetOverlay = document.getElementById('bottom-sheet-overlay');
-    if (sheetOverlay) sheetOverlay.classList.remove('active');
-    return true;
-}
-
-function _closeOpenFabPicker() {
-    var fabPicker = document.getElementById('fab-contact-picker-sheet');
-    if (!fabPicker || !fabPicker.classList.contains('open')) return false;
-    if (typeof closeFabContactPicker === 'function') closeFabContactPicker();
-    return true;
-}
-
-function _closeOpenContactSheet() {
-    var contactSheet = document.getElementById('contact-detail-sheet');
-    if (!contactSheet) return false;
-    contactSheet.remove();
-    var contactOverlay = document.getElementById('contact-detail-overlay');
-    if (contactOverlay) contactOverlay.remove();
+    var more = document.getElementById('bottom-sheet-overlay');
+    if (!more || more.hidden) return false;
+    _closeMoreSheet();
     return true;
 }
 
@@ -609,43 +652,66 @@ function _handleAppBackNavigation(opts) {
         (window.RS && typeof RS.closeImageViewer === 'function' && RS.closeImageViewer()) ||
         (window.RS && typeof RS.closeMessageActionMenu === 'function' && RS.closeMessageActionMenu()) ||
         _closeOpenBottomSheet() ||
-        (typeof channelsHandleMemberPaneBack === 'function' && channelsHandleMemberPaneBack()) ||
-        _closeOpenFabPicker() ||
-        _closeOpenContactSheet()
+        (typeof channelsHandleMemberPaneBack === 'function' && channelsHandleMemberPaneBack())
     ) {
         if (fromPopState) _pushCurrentHistoryAnchor();
         return true;
     }
 
-    if (typeof isSettingsMobileDetailActive === 'function' && isSettingsMobileDetailActive()) {
-        if (typeof showSettingsMobileSectionIndex === 'function') {
-            showSettingsMobileSectionIndex();
-        }
+    // Only the view on screen: a detail left open in a hidden view must not swallow Back.
+    var detail = _activeViewDetail();
+    if (detail) {
+        detail.close();
         if (fromPopState) _pushCurrentHistoryAnchor();
         return true;
     }
 
-    // chat-detail / game-detail are tracked on the view-stack — pop() clears
-    // their classes as a side effect.
+    // The view stack: a conversation, room or game leaves over its list as the back swipe moves it.
     if (RS.viewStack && typeof RS.viewStack.depth === 'function' && RS.viewStack.depth() > 1) {
-        RS.viewStack.pop();
+        RS.viewStack.back();
         if (fromPopState) _pushCurrentHistoryAnchor();
         return true;
     }
 
     if (isCompactLayout() && MORE_VIEWS.indexOf(currentView) !== -1) {
-        if (fromPopState && state && PRIMARY_TAB_VIEWS.indexOf(state.view) !== -1) {
-            switchView(state.view, { skipHistory: true, back: true });
-        } else {
-            switchView(_lastPrimaryTabView(), { back: true });
-        }
+        _backFromMoreView(fromPopState, state);
         return true;
     }
 
     return false;
 }
 
+// Where Back from a More destination goes: the screen it was opened from, else the last tab.
+function _moreBackTarget(fromPopState, state) {
+    var at = _viewTrail.length - 1;
+    while (at >= 0 && _viewTrail[at].view === currentView) at--;
+    var entry = at >= 0 ? _viewTrail[at] : null;
+    var view = entry ? entry.view
+        : (fromPopState && state && PRIMARY_TAB_VIEWS.indexOf(state.view) !== -1 ? state.view : _lastPrimaryTabView());
+    return { at: at, entry: entry, view: view };
+}
+
+// opts.transition: 'none' when a back swipe has already moved the pages.
+function _backFromMoreView(fromPopState, state, opts) {
+    if (_navTransitioning) {
+        if (fromPopState) _pushCurrentHistoryAnchor();
+        return;
+    }
+    var target = _moreBackTarget(fromPopState, state);
+    _viewTrail.length = Math.max(0, target.at);
+    var entry = target.entry;
+    switchView(target.view, {
+        back: true,
+        skipHistory: !!fromPopState,
+        detail: entry ? entry.detail : null,
+        transition: opts && opts.transition
+    });
+    // Still inside More: keep an entry so the next history Back reaches this handler.
+    if (fromPopState && MORE_VIEWS.indexOf(currentView) !== -1) _pushCurrentHistoryAnchor();
+}
+
 window.RS = window.RS || {};
+window.RS.nav = { registerDetail: function(viewId, level) { VIEW_DETAIL_LEVELS[viewId] = level; } };
 window.RS.handleAppBackNavigation = _handleAppBackNavigation;
 window.RS.handleAndroidBack = function() {
     return _handleAppBackNavigation({ source: 'android' });
@@ -671,121 +737,34 @@ function _initHistoryNavigation() {
     });
 }
 
-function showAboutModal() {
-    var existing = document.getElementById('about-modal-overlay');
-    if (existing) existing.remove();
-
-    var overlay = document.createElement('div');
-    overlay.id = 'about-modal-overlay';
-    overlay.className = 'modal-overlay active';
-    overlay.innerHTML =
-        '<div class="modal" style="max-width:420px;">' +
-            '<div class="modal-header">' +
-                '<h3>About Ratspeak</h3>' +
-                '<button class="modal-close" id="about-modal-close">&times;</button>' +
-            '</div>' +
-            '<div class="modal-body about-modal-body">' +
-                '<p class="font-600 about-modal-title">Ratspeak <span class="mono text-muted-color about-modal-version" id="about-modal-version"></span></p>' +
-                '<p>Real-time dashboard for Reticulum mesh networks. Encrypted messaging, dynamic node management, and network health monitoring.</p>' +
-                '<p class="about-modal-link-row">' +
-                    '<a href="https://ratspeak.org" target="_blank" rel="noopener" class="text-link">ratspeak.org</a>' +
-                    ' &middot; ' +
-                    '<a href="https://reticulum.network" target="_blank" rel="noopener" class="text-link">reticulum.network</a>' +
-                '</p>' +
-                '<div class="about-policy-links" aria-label="Ratspeak policies and support">' +
-                    '<button type="button" data-about-document="privacy">Privacy</button>' +
-                    '<button type="button" data-about-document="terms">Terms</button>' +
-                    '<button type="button" data-about-document="guidelines">Guidelines</button>' +
-                    '<button type="button" data-about-document="support">Support</button>' +
-                '</div>' +
-            '</div>' +
-        '</div>';
-    document.body.appendChild(overlay);
-
-    RS.invoke('api_version').then(function(data) {
-        var version = data && data.version ? String(data.version) : '';
-        var versionEl = document.getElementById('about-modal-version');
-        if (versionEl && version) versionEl.textContent = 'v.' + version;
-    }).catch(function() {});
-
-    function close() { overlay.remove(); }
-    document.getElementById('about-modal-close').addEventListener('click', close);
-    overlay.querySelectorAll('[data-about-document]').forEach(function(button) {
-        button.addEventListener('click', function() {
-            var documentId = button.getAttribute('data-about-document');
-            close();
-            if (RS.legal && typeof RS.legal.open === 'function') RS.legal.open(documentId);
-        });
-    });
-    overlay.addEventListener('click', function(e) {
-        if (e.target === overlay) close();
-    });
-
-    var content = overlay.querySelector('.modal');
-    if (content) {
-        RS.gestures.attachDragDismiss(content, {
-            axis: 'y',
-            blockIfScrolled: true,
-            onCommit: close
-        });
-    }
-}
-
 function initSidebarCollapse() {
     var btn = document.getElementById('sidebar-collapse-btn');
     var sidebar = document.getElementById('sidebar');
     if (!btn || !sidebar) return;
 
-    var collapsed = false;
-    try { collapsed = localStorage.getItem('rs-sidebar-collapsed') === '1'; } catch(e) {}
-    if (collapsed) sidebar.classList.add('collapsed');
+    // Narrow desktop windows, including small screens the shell zooms out, use the icon rail.
+    var narrow = window.matchMedia
+        ? window.matchMedia('(min-width: ' + (RS.config.MOBILE_BREAKPOINT + 1) + 'px) and (max-width: 879px)')
+        : null;
 
+    function stored() {
+        try { return localStorage.getItem('rs-sidebar-collapsed') === '1'; } catch(e) { return false; }
+    }
+
+    function apply() {
+        var isCollapsed = stored() || !!(narrow && narrow.matches);
+        sidebar.classList.toggle('collapsed', isCollapsed);
+        var label = isCollapsed ? 'Expand sidebar' : 'Collapse sidebar';
+        btn.setAttribute('aria-label', label);
+        btn.title = label;
+    }
+
+    apply();
+    if (narrow) narrow.addEventListener('change', apply);
     btn.addEventListener('click', function() {
-        sidebar.classList.toggle('collapsed');
-        var isCollapsed = sidebar.classList.contains('collapsed');
-        try { localStorage.setItem('rs-sidebar-collapsed', isCollapsed ? '1' : '0'); } catch(e) {}
-        var icon = btn.querySelector('.nav-icon');
-        if (icon) icon.style.transform = isCollapsed ? 'rotate(180deg)' : '';
-    });
-}
-
-function initMobileSidebar() {
-    var hamburger = document.getElementById('hamburger-btn');
-    var sidebar = document.getElementById('sidebar');
-    var overlay = document.getElementById('sidebar-overlay');
-    if (!hamburger || !sidebar || !overlay) return;
-
-    function openSidebar() {
-        sidebar.classList.add('open');
-        overlay.classList.add('active');
-    }
-
-    function closeSidebar() {
-        sidebar.classList.remove('open');
-        overlay.classList.remove('active');
-    }
-
-    hamburger.addEventListener('click', function(e) {
-        e.stopPropagation();
-        if (sidebar.classList.contains('open')) {
-            closeSidebar();
-        } else {
-            openSidebar();
-        }
-    });
-
-    overlay.addEventListener('click', closeSidebar);
-
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape' && sidebar.classList.contains('open')) {
-            closeSidebar();
-        }
-    });
-
-    document.querySelectorAll('.nav-item').forEach(function(item) {
-        item.addEventListener('click', function() {
-            closeSidebar();
-        });
+        var next = !sidebar.classList.contains('collapsed');
+        try { localStorage.setItem('rs-sidebar-collapsed', next ? '1' : '0'); } catch(e) {}
+        apply();
     });
 }
 
@@ -799,7 +778,7 @@ function initBottomBar() {
     var bar = document.getElementById('bottom-bar');
     if (!bar) return;
 
-    bar.querySelectorAll('.bottom-bar-item').forEach(function(item) {
+    bar.querySelectorAll('.ui-tab[data-view]').forEach(function(item) {
         item.addEventListener('click', function(e) {
             e.preventDefault();
             if (_isMobileNavigationBlocked()) {
@@ -818,6 +797,17 @@ function initBottomBar() {
             }
         });
     });
+    // Menu opens its sheet; it never switches the view by itself.
+    var menuTab = bar.querySelector('.shell-tab-menu');
+    if (menuTab) menuTab.addEventListener('click', function(e) {
+        e.preventDefault();
+        if (_isMobileNavigationBlocked()) {
+            e.stopPropagation();
+            return;
+        }
+        if (_bbDidLongPress) { _bbDidLongPress = false; return; }
+        _openMoreSheet(menuTab);
+    });
 
     var DURATION = RS.gestures.LONG_PRESS_BOTTOM_BAR_MS;
     var DELAY = RS.gestures.LONG_PRESS_BOTTOM_BAR_DELAY_MS;
@@ -828,13 +818,10 @@ function initBottomBar() {
     function _easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
 
     // Home-indicator inset: system swipe-home wins over long-press in that strip.
-    var _sabPx = 0;
-    function _readSab() {
-        var v = getComputedStyle(document.documentElement).getPropertyValue('--sab');
-        _sabPx = parseFloat(v) || 0;
+    // Read per touch; a resize listener forced a style pass on every IME step.
+    function _sabPx() {
+        return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sab')) || 0;
     }
-    _readSab();
-    window.addEventListener('resize', _readSab);
 
     // Captured by closures so attachLongPress stays UI-agnostic.
     var ringEl = null;
@@ -859,11 +846,11 @@ function initBottomBar() {
     RS.gestures.attachLongPress(bar, {
         duration: DURATION,
         delayMs: DELAY,
-        moveCancelPx: RS.gestures.LONG_PRESS_MOVE_CANCEL_PX,
-        // Skip when touch lands in the OS home-indicator strip or during setup.
+        // Skip when touch lands in the OS home-indicator strip or while gated.
         excludeZone: function(touch) {
-            if (typeof _isSetupActive === 'function' && _isSetupActive()) return true;
-            return _sabPx > 0 && touch.clientY > window.innerHeight - _sabPx;
+            if (typeof _isHostGated === 'function' && _isHostGated()) return true;
+            var sab = _sabPx();
+            return sab > 0 && touch.clientY > window.innerHeight - sab;
         },
         // begin = at DELAY (ringProgress 0); almost = 70% through post-delay window.
         hapticStages: [
@@ -918,7 +905,7 @@ function initBottomBar() {
             haptic('heavy');
 
             var hit = document.elementFromPoint(touch.clientX, touch.clientY);
-            var bbItem = (hit && hit.closest) ? hit.closest('.bottom-bar-item') : null;
+            var bbItem = (hit && hit.closest) ? hit.closest('.ui-tab') : null;
             if (bbItem) {
                 bbItem.classList.add('announcing');
                 setTimeout(function() { bbItem.classList.remove('announcing'); }, 1500);
@@ -1043,84 +1030,99 @@ function showAnnounceFailAnimation(originEl, cx, cy) {
     setTimeout(function() { overlay.remove(); }, 750);
 }
 
-function initSidebarCloseBtn() {
-    var closeBtn = document.getElementById('sidebar-close-btn');
-    var sidebar = document.getElementById('sidebar');
-    var overlay = document.getElementById('sidebar-overlay');
-    if (!closeBtn || !sidebar) return;
-
-    closeBtn.addEventListener('click', function() {
-        sidebar.classList.remove('open');
-        if (overlay) overlay.classList.remove('active');
-    });
+// The phone's Menu sheet, from the Menu tab: you (Profile, and your contact card), Ratspeak Core (the
+// network sheet, net_status.js), then Calls, Contacts, Games, and Settings.
+var _moreTrigger = null;
+function _openMoreSheet(trigger) {
+    var modal = document.getElementById('bottom-sheet-overlay');
+    var sheet = document.getElementById('bottom-sheet');
+    if (!modal || !sheet || !modal.hidden) return;
+    _renderMoreYou();
+    modal.hidden = false;
+    _moreTrigger = trigger || document.getElementById('bb-menu');
+    if (_moreTrigger) _moreTrigger.setAttribute('aria-expanded', 'true');
+    if (typeof _trapFocus === 'function') _trapFocus(sheet);
+    // Push state so OS back closes the sheet before navigating.
+    history.pushState({ view: currentView, sheet: true }, '', '#' + currentView);
 }
 
-function initSidebarSwipe() {
-    var sidebar = document.getElementById('sidebar');
-    var overlay = document.getElementById('sidebar-overlay');
-    if (!sidebar) return;
+function _closeMoreSheet() {
+    var modal = document.getElementById('bottom-sheet-overlay');
+    var sheet = document.getElementById('bottom-sheet');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    if (_moreTrigger) _moreTrigger.setAttribute('aria-expanded', 'false');
+    _moreTrigger = null;
+    if (sheet && typeof _releaseFocus === 'function') _releaseFocus(sheet);
+    if (sheet) { sheet.style.transform = ''; sheet.style.transition = ''; }
+}
 
-    RS.gestures.attachSwipe(sidebar, {
-        direction: 'left',
-        distanceThreshold: RS.gestures.SWIPE_DISTANCE_PX,
-        hapticAt: { commit: 'selection' },
-        skipIf: function() {
-            return typeof _isSetupActive === 'function' && _isSetupActive();
-        },
-        onProgress: function(dx) {
-            if (dx < 0) {
-                sidebar.style.transition = 'none';
-                sidebar.style.transform = 'translateX(' + dx + 'px)';
-            }
-        },
-        onCommit: function() {
-            sidebar.style.transition = '';
-            sidebar.style.transform = '';
-            sidebar.classList.remove('open');
-            if (overlay) overlay.classList.remove('active');
-        },
-        onCancel: function() {
-            sidebar.style.transition = 'transform 0.2s cubic-bezier(0.2, 0, 0, 1)';
-            sidebar.style.transform = '';
-        }
+// The three tab roots' heads (phone): your face at the left opens your contact card; the right holds the
+// network's tag while the network needs you (net_status.js).
+var SHELL_HEAD_VIEWS = ['peers', 'message', 'channels'];
+function initShellHeads() {
+    SHELL_HEAD_VIEWS.forEach(function(view) {
+        var head = document.querySelector('#view-' + view + ' .ui-pane-head');
+        if (!head || head.querySelector('.shell-head-you')) return;
+        head.insertAdjacentHTML('afterbegin', '<button type="button" class="shell-head-you" aria-label="Your contact card" aria-haspopup="dialog" aria-expanded="false">' +
+            '<span class="ui-avatar ui-avatar--32" aria-hidden="true"></span></button>');
+        head.insertAdjacentHTML('beforeend', '<div class="ui-pane-actions shell-head-actions shell-head-status">' +
+            '<button type="button" class="ui-btn ui-btn--sm shell-net-tag is-reach-muted" aria-label="Network" aria-haspopup="dialog" aria-expanded="false" hidden>' +
+            '<span class="ui-dot" aria-hidden="true"></span><span class="shell-net-tag-word"></span></button></div>');
     });
+    _renderHeadFaces();
+    _paintMenuTab();
+}
+
+// Your face opens your contact card, and Back, the scrim, or Close returns to it.
+function _openYourCard(face) {
+    if (typeof openActiveIdentityContactCard !== 'function') return;
+    openActiveIdentityContactCard({ onClose: function() { face.setAttribute('aria-expanded', 'false'); } });
+    if (document.querySelector('.contact-card-dialog')) face.setAttribute('aria-expanded', 'true');
 }
 
 function initBottomSheet() {
-    var trigger = document.getElementById('bottom-bar-hamburger');
     var sheet = document.getElementById('bottom-sheet');
-    var overlay = document.getElementById('bottom-sheet-overlay');
-    if (!trigger || !sheet || !overlay) return;
+    var modal = document.getElementById('bottom-sheet-overlay');
+    if (!sheet || !modal) return;
+    sheet._ratspeakDismiss = _closeMoreSheet;
 
-    function openSheet() {
-        RS.ui.openExistingSheet(sheet, overlay);
-        // Push state so OS back closes the sheet before navigating.
-        history.pushState({ view: currentView, sheet: true }, '', '#' + currentView);
-    }
-    function closeSheet() {
-        RS.ui.closeExistingSheet(sheet, overlay);
-    }
-    sheet._ratspeakDismiss = closeSheet;
-
-    trigger.addEventListener('click', function(e) {
+    document.addEventListener('click', function(e) {
+        var face = e.target.closest && e.target.closest('.shell-head-you');
+        if (!face) return;
         e.preventDefault();
-        e.stopPropagation();
-        sheet.classList.contains('open') ? closeSheet() : openSheet();
+        _openYourCard(face);
     });
 
-    overlay.addEventListener('click', closeSheet);
+    modal.addEventListener('click', function(e) {
+        if (e.target === modal) _closeMoreSheet();
+    });
 
     document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape' && sheet.classList.contains('open')) closeSheet();
+        if (e.key === 'Escape' && !modal.hidden) _closeMoreSheet();
     });
 
-    sheet.querySelectorAll('.bottom-sheet-item[data-view]').forEach(function(item) {
+    // The sheet extends the tab bar; unfolding or resizing into the sidebar layout retires both.
+    if (window.matchMedia) {
+        window.matchMedia('(max-width: ' + RS.config.MOBILE_BREAKPOINT + 'px)').addEventListener('change', function(e) {
+            if (!e.matches) _closeMoreSheet();
+        });
+    }
+
+    sheet.querySelectorAll('[data-view]').forEach(function(item) {
         item.addEventListener('click', function(e) {
             e.preventDefault();
             var targetView = this.dataset.view;
-            closeSheet();
-            // Let close animation clear before switching views.
+            _closeMoreSheet();
+            // Let the sheet go before switching views.
             setTimeout(function() {
+                // The destination already on screen returns to its list.
+                if (targetView === currentView) {
+                    var level = VIEW_DETAIL_LEVELS[targetView];
+                    if (level) level.reset();
+                    history.replaceState({ view: currentView }, '', '#' + currentView);
+                    return;
+                }
                 var isDrillDown = TAB_VIEWS.indexOf(targetView) === -1;
                 switchView(targetView, {
                     pushState: isDrillDown,
@@ -1130,7 +1132,112 @@ function initBottomSheet() {
         });
     });
 
+    var copy = document.getElementById('more-copy-address');
+    if (copy) copy.addEventListener('click', function() {
+        if (!_shellAddress || typeof RS.copyText !== 'function') return;
+        Promise.resolve(RS.copyText(_shellAddress)).then(function(ok) {
+            if (!ok) {
+                if (typeof showToast === 'function') showToast('Could not copy your LXMF address', 'toast-error', 3000);
+                return;
+            }
+            if (typeof showCopyConfirmationToast === 'function') showCopyConfirmationToast('LXMF address');
+            copy.innerHTML = RS.kit.icon('check');
+            clearTimeout(copy._rsCopiedTimer);
+            copy._rsCopiedTimer = setTimeout(function() { copy.innerHTML = RS.kit.icon('copy'); }, 2000);
+        });
+    });
+
+    var share = document.getElementById('more-share-card');
+    if (share) share.addEventListener('click', function() {
+        _closeMoreSheet();
+        if (typeof openActiveIdentityContactCard === 'function') openActiveIdentityContactCard();
+    });
+
+    RS.gestures.attachDragDismiss(sheet, {
+        axis: 'y',
+        blockIfScrolled: true,
+        scrim: modal,
+        onCommit: _closeMoreSheet
+    });
 }
+
+// You, in the sidebar foot (with your reach, net_status.js), the phone heads, and atop the Menu sheet.
+var _shellAddress = '';
+var _shellName = '';
+function renderShellIdentity(hash, name) {
+    if (!hash) return;
+    var label = name || 'Unnamed';
+    _shellAddress = hash;
+    _shellName = label;
+    var sidebarIcon = document.getElementById('sidebar-identity-icon');
+    if (sidebarIcon) sidebarIcon.innerHTML = identityAvatar(hash, 32);
+    var moreIcon = document.getElementById('more-identity-icon');
+    if (moreIcon) moreIcon.innerHTML = identityAvatar(hash, 48);
+    _renderHeadFaces();
+    ['sidebar-identity-name', 'more-identity-name'].forEach(function(id) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = label;
+    });
+    _renderMoreYou();
+    var more = document.getElementById('more-identity');
+    if (more) more.setAttribute('aria-label', label + ', open Profile');
+    if (RS.netShell) RS.netShell.paint();
+}
+// The sheet's you: your status, else your address (8…8 fits beside its buttons on any phone).
+function _renderMoreYou() {
+    var sub = document.getElementById('more-identity-hash');
+    if (!sub || !_shellAddress) return;
+    var status = typeof _activeProfileStatus === 'string' ? _activeProfileStatus : '';
+    sub.textContent = status || RS.kit.hash.mid(_shellAddress);
+    sub.classList.toggle('ui-hash', !status);
+}
+function _renderHeadFaces() {
+    if (!_shellAddress) return;
+    document.querySelectorAll('.shell-head-you > .ui-avatar').forEach(function(face) {
+        if (face.getAttribute('data-seed') === _shellAddress) return;
+        face.setAttribute('data-seed', _shellAddress);
+        face.innerHTML = identityAvatar(_shellAddress, 32);
+    });
+}
+// Games waiting for you: a dot in the sidebar, the count in the Menu sheet, and the Menu tab's dot.
+var _shellGamesWaiting = 0;
+function setShellGamesWaiting(count) {
+    count = Math.max(0, Math.floor(Number(count) || 0));
+    _shellGamesWaiting = count;
+    var dot = document.getElementById('nav-games-unread');
+    if (dot) dot.hidden = count === 0;
+    var badge = document.getElementById('bs-games-unread');
+    if (badge) {
+        badge.hidden = count === 0;
+        badge.textContent = count > 99 ? '99+' : String(count);
+        badge.setAttribute('aria-label', count + ' waiting for you');
+    }
+    _paintMenuTab();
+}
+// The Menu tab carries the missed-call count (calls.js), else the games dot: never both.
+var _shellMissedCalls = 0;
+function setShellMissedCalls(count) {
+    _shellMissedCalls = Math.max(0, Math.floor(Number(count) || 0));
+    _paintMenuTab();
+}
+function _paintMenuTab() {
+    var tab = document.getElementById('bb-menu');
+    if (!tab) return;
+    var missed = _shellMissedCalls, games = _shellGamesWaiting;
+    var count = document.getElementById('bb-menu-count');
+    if (count) {
+        count.hidden = missed === 0;
+        count.textContent = missed > 99 ? '99+' : String(missed);
+    }
+    var dot = document.getElementById('bb-menu-unread');
+    if (dot) dot.hidden = missed > 0 || games === 0;
+    tab.setAttribute('aria-label', 'Menu' + (missed ? ', ' + missed + ' missed call' + (missed === 1 ? '' : 's') : '') +
+        (games ? ', Games has updates' : ''));
+}
+
+window.RS = window.RS || {};
+RS.shell = { setIdentity: renderShellIdentity, setGamesWaiting: setShellGamesWaiting, setMissedCalls: setShellMissedCalls,
+    openMenu: _openMoreSheet, openMore: _openMoreSheet, closeMore: _closeMoreSheet };
 
 // Wires swipe-down + overlay-tap dismissal in one call.
 function initSheetSwipeDismiss(sheetId, overlayId, closeFn) {
@@ -1155,6 +1262,8 @@ var _waitingForKeyboard = false;
 var _keyboardStableTimer = null;
 var _focusedFieldRevealFrame = null;
 var _maxViewportHeight = 0;
+// A viewport unchanged for this long has finished a multi-step IME resize.
+var KEYBOARD_SETTLE_MS = 100;
 
 function _visualViewportGeometry(visualHeight, offsetTop, pageTop, bodyTop, scrollTop) {
     var normalizedScroll = Math.max(0, Number(scrollTop) || 0);
@@ -1175,6 +1284,25 @@ function _keyboardViewportMetrics(innerHeight, visualHeight, offsetTop, maxViewp
         open: open,
         inset: open ? Math.max(0, innerHeight - visualHeight - (offsetTop || 0)) : 0
     };
+}
+
+// The layout height fixed sheets sit in. iOS never shrinks it for the keyboard, but as the
+// composer takes focus WKWebView briefly reports innerHeight at the shrunk height and sends no
+// event when it recovers, so measure from the full height there. Elsewhere the layout really shrinks.
+function _sheetLayoutHeight(innerHeight, maxViewportHeight, ios) {
+    return ios ? Math.max(innerHeight, maxViewportHeight || 0) : innerHeight;
+}
+
+// IME resizes come in steps: open on the first past the threshold, close at full height or once settled.
+function _keyboardOpenAfterResize(wasOpen, innerHeight, visualHeight, maxViewportHeight, settled) {
+    if (_keyboardViewportMetrics(innerHeight, visualHeight, 0, maxViewportHeight).open) return true;
+    return wasOpen && !settled && visualHeight < maxViewportHeight - 1;
+}
+
+// A root custom property write restyles the whole page; the inline read is free.
+function _setRootStyleProperty(name, value) {
+    var style = document.documentElement.style;
+    if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
 }
 
 function _revealFocusedSheetField(el) {
@@ -1210,23 +1338,28 @@ function _scheduleFocusedFieldReveal(el) {
     });
 }
 
-function _chatMessagesNearBottomForKeyboard() {
-    var msgContainer = document.body.classList.contains('view-channel-detail')
+function _chatMessagesForKeyboard() {
+    return document.body.classList.contains('view-channel-detail')
         ? document.getElementById('channel-transcript')
         : document.getElementById('lxmf-messages');
+}
+
+function _chatMessagesNearBottomForKeyboard() {
+    var msgContainer = _chatMessagesForKeyboard();
     if (!msgContainer) return true;
-    if (window.RS && RS.chatScroll) return RS.chatScroll.nearBottom(msgContainer);
-    var bottomGap = Math.max(0, msgContainer.scrollHeight - msgContainer.clientHeight - msgContainer.scrollTop);
-    return bottomGap <= 160;
+    return RS.chatScroll.nearBottom(msgContainer);
+}
+
+function _chatMessagesFollowingForKeyboard() {
+    var msgContainer = _chatMessagesForKeyboard();
+    if (!msgContainer) return true;
+    return RS.chatScroll.isFollowing(msgContainer);
 }
 
 function _pinChatMessagesToBottomForKeyboard() {
-    var msgContainer = document.body.classList.contains('view-channel-detail')
-        ? document.getElementById('channel-transcript')
-        : document.getElementById('lxmf-messages');
+    var msgContainer = _chatMessagesForKeyboard();
     if (!msgContainer) return;
-    if (window.RS && RS.chatScroll) RS.chatScroll.pinToBottom(msgContainer);
-    else msgContainer.scrollTop = msgContainer.scrollHeight;
+    RS.chatScroll.pinToBottom(msgContainer);
 }
 
 function initKeyboardDetection() {
@@ -1239,8 +1372,70 @@ function initKeyboardDetection() {
 
     var _prevKeyboardOpen = false;
     var _fullAppHeight = 0;
+    var _viewportFrame = null;
+    var _viewportFramePending = false;
+    var _viewportOffsetTop = window.visualViewport.offsetTop;
+
+    function setKeyboardOpen(open) {
+        if (open === _prevKeyboardOpen) return;
+        _prevKeyboardOpen = open;
+        if (bar) bar.classList.toggle('keyboard-open', open);
+        document.documentElement.classList.toggle('keyboard-open', open);
+    }
+
+    // Android: IME padding resizes WebView; geometry is read before any write.
+    function applyViewport(settled) {
+        var currentHeight = window.visualViewport.height;
+        var innerHeight = window.innerHeight;
+        var mobile = isMobile();
+        if (currentHeight > _maxViewportHeight) _maxViewportHeight = currentHeight;
+        var inConversationDetail =
+            document.body.classList.contains('view-chat-detail') ||
+            document.body.classList.contains('view-channel-detail');
+        var keyboardOpen = _keyboardOpenAfterResize(
+            _prevKeyboardOpen, innerHeight, currentHeight, _maxViewportHeight, settled);
+        var documentScrolled = mobile && keyboardOpen && inConversationDetail &&
+            (window.scrollY > 0 || document.documentElement.scrollTop > 0);
+
+        if (mobile) {
+            if (!keyboardOpen) _fullAppHeight = currentHeight;
+            // Outside chat: leave --app-height alone so other inputs don't reflow.
+            if (!keyboardOpen || inConversationDetail) {
+                _setRootStyleProperty('--app-height', currentHeight + 'px');
+            }
+            if (documentScrolled) window.scrollTo(0, 0);
+        }
+        setKeyboardOpen(keyboardOpen);
+
+        clearTimeout(_keyboardStableTimer);
+        if (!settled) {
+            _keyboardStableTimer = setTimeout(function() { applyViewport(true); }, KEYBOARD_SETTLE_MS);
+        }
+        if (!_waitingForKeyboard) return;
+        if (keyboardOpen) _pinChatMessagesToBottomForKeyboard();
+        if (settled) _waitingForKeyboard = false;
+    }
+
+    // Apply in the event (a rAF paints a frame of old layout at the new size); coalesce the rest.
+    function scheduleViewport() {
+        if (_viewportFrame !== null) {
+            _viewportFramePending = true;
+            return;
+        }
+        applyViewport(false);
+        _viewportFrame = requestAnimationFrame(function() {
+            _viewportFrame = null;
+            if (!_viewportFramePending) return;
+            _viewportFramePending = false;
+            applyViewport(false);
+        });
+    }
 
     function onResize() {
+        if (!isIOS()) {
+            scheduleViewport();
+            return;
+        }
         var vv = window.visualViewport;
         var currentHeight = vv.height;
 
@@ -1251,108 +1446,93 @@ function initKeyboardDetection() {
         var inConversationDetail =
             document.body.classList.contains('view-chat-detail') ||
             document.body.classList.contains('view-channel-detail');
-        var keyboardOpen = false;
+        var activeComposer = document.activeElement;
+        // Capture intent before changing viewport geometry. A smaller viewport
+        // can create a large bottom gap without the user scrolling at all.
+        var followIOSChat = inConversationDetail && activeComposer &&
+            _isChatComposerField(activeComposer) &&
+            _chatMessagesFollowingForKeyboard();
 
-        if (isIOS()) {
-            var documentScroll = Math.max(
+        var documentScroll = Math.max(
+            Number(window.scrollY) || 0,
+            Number(document.documentElement.scrollTop) || 0
+        );
+        if (inConversationDetail && documentScroll > 0) {
+            window.scrollTo(0, 0);
+            documentScroll = Math.max(
                 Number(window.scrollY) || 0,
                 Number(document.documentElement.scrollTop) || 0
             );
-            if (inConversationDetail && documentScroll > 0) {
-                window.scrollTo(0, 0);
-                documentScroll = Math.max(
-                    Number(window.scrollY) || 0,
-                    Number(document.documentElement.scrollTop) || 0
-                );
-            }
-            var bodyRect = document.body.getBoundingClientRect();
-            var visualGeometry = _visualViewportGeometry(
-                currentHeight,
-                vv.offsetTop,
-                vv.pageTop,
-                bodyRect.top,
-                documentScroll
-            );
-
-            // WKWebView can report offsetTop late, so use the effective
-            // rendered offset when anchoring fixed sheets and conversations.
-            var keyboardMetrics = _keyboardViewportMetrics(
-                window.innerHeight,
-                currentHeight,
-                visualGeometry.offset,
-                _maxViewportHeight
-            );
-            keyboardOpen = keyboardMetrics.open;
-
-            // Fixed sheets are laid out against WKWebView's layout viewport,
-            // while the keyboard reduces the visual viewport. Publish both
-            // measurements so every canonical form sheet can stay above the
-            // IME instead of relying on device-specific offsets.
-            document.documentElement.style.setProperty('--visual-viewport-height', currentHeight + 'px');
-            document.documentElement.style.setProperty('--visual-viewport-top', visualGeometry.offset + 'px');
-            document.documentElement.style.setProperty('--keyboard-inset', keyboardMetrics.inset + 'px');
-            if (keyboardOpen && inConversationDetail) {
-                // Size and anchor the whole conversation to the visual
-                // viewport. On iOS 26 WKWebView can pan the rendered body while
-                // scrollTop remains zero; height alone leaves the composer
-                // behind the keyboard, so the effective top offset is required.
-                document.documentElement.style.setProperty('--app-height', currentHeight + 'px');
-            } else if (!keyboardOpen) {
-                _fullAppHeight = currentHeight;
-                document.documentElement.style.setProperty('--app-height', currentHeight + 'px');
-            }
-            // Outside chat: leave --app-height alone so other inputs don't reflow.
-        } else {
-            // Preserve the Android pipeline used through v1.0.29: native IME
-            // padding moves WebView immediately, and visualViewport supplies
-            // the matching CSS height for conversation layout and dismissal.
-            var keyboardHeight = window.innerHeight - currentHeight;
-            var heightDrop = _maxViewportHeight > 0 ? _maxViewportHeight - currentHeight : 0;
-            keyboardOpen = keyboardHeight > 150 || heightDrop > 150;
-            if (isMobile()) {
-                if (keyboardOpen && inConversationDetail) {
-                    document.documentElement.style.setProperty('--app-height', currentHeight + 'px');
-                    if (window.scrollY > 0 || document.documentElement.scrollTop > 0) {
-                        window.scrollTo(0, 0);
-                    }
-                } else if (!keyboardOpen) {
-                    _fullAppHeight = currentHeight;
-                    document.documentElement.style.setProperty('--app-height', currentHeight + 'px');
-                }
-            }
         }
+        var bodyRect = document.body.getBoundingClientRect();
+        var visualGeometry = _visualViewportGeometry(
+            currentHeight,
+            vv.offsetTop,
+            vv.pageTop,
+            bodyRect.top,
+            documentScroll
+        );
+
+        // WKWebView can report offsetTop late, so use the effective
+        // rendered offset when anchoring fixed sheets and conversations.
+        var keyboardMetrics = _keyboardViewportMetrics(
+            _sheetLayoutHeight(window.innerHeight, _maxViewportHeight, typeof isIOS === 'function' && isIOS()),
+            currentHeight,
+            visualGeometry.offset,
+            _maxViewportHeight
+        );
+        var keyboardOpen = keyboardMetrics.open;
+
+        // Fixed sheets are laid out against WKWebView's layout viewport,
+        // while the keyboard reduces the visual viewport. Publish both
+        // measurements so every canonical form sheet can stay above the
+        // IME instead of relying on device-specific offsets.
+        document.documentElement.style.setProperty('--visual-viewport-height', currentHeight + 'px');
+        document.documentElement.style.setProperty('--visual-viewport-top', visualGeometry.offset + 'px');
+        document.documentElement.style.setProperty('--keyboard-inset', keyboardMetrics.inset + 'px');
+        if (keyboardOpen && inConversationDetail) {
+            // Size and anchor the whole conversation to the visual
+            // viewport. On iOS 26 WKWebView can pan the rendered body while
+            // scrollTop remains zero; height alone leaves the composer
+            // behind the keyboard, so the effective top offset is required.
+            document.documentElement.style.setProperty('--app-height', currentHeight + 'px');
+        } else if (!keyboardOpen) {
+            _fullAppHeight = currentHeight;
+            document.documentElement.style.setProperty('--app-height', currentHeight + 'px');
+        }
+        // Outside chat: leave --app-height alone so other inputs don't reflow.
 
         if (keyboardOpen) {
             if (bar) bar.classList.add('keyboard-open');
             document.documentElement.classList.add('keyboard-open');
 
-            if (isIOS()) {
-                var active = document.activeElement;
-                if (active && active.closest && active.closest('.bottom-sheet.open')) {
-                    _scheduleFocusedFieldReveal(active);
-                }
-            }
-
-            if (_waitingForKeyboard) {
-                clearTimeout(_keyboardStableTimer);
-                _keyboardStableTimer = setTimeout(function() {
-                    _waitingForKeyboard = false;
-                    _pinChatMessagesToBottomForKeyboard();
-                }, 100);
+            var active = document.activeElement;
+            if (active && active.closest && active.closest('.bottom-sheet.open')) {
+                _scheduleFocusedFieldReveal(active);
             }
         } else {
             if (bar) bar.classList.remove('keyboard-open');
             document.documentElement.classList.remove('keyboard-open');
-            _waitingForKeyboard = false;
-            clearTimeout(_keyboardStableTimer);
         }
 
         _prevKeyboardOpen = keyboardOpen;
+        // Every iOS viewport adjustment uses the shared cancellable scroll
+        // controller, including late keyboard/accessory-bar changes. A real
+        // history scroll owns followLatest and cancels its pending pins.
+        if (followIOSChat) _pinChatMessagesToBottomForKeyboard();
     }
 
     window.visualViewport.addEventListener('resize', onResize);
     if (isIOS()) window.addEventListener('resize', onResize);
     window.visualViewport.addEventListener('scroll', function() {
+        if (!isIOS()) {
+            // A scroll without an offset change cannot move the conversation.
+            var offsetTop = window.visualViewport.offsetTop;
+            if (offsetTop === _viewportOffsetTop) return;
+            _viewportOffsetTop = offsetTop;
+            scheduleViewport();
+            return;
+        }
         // Pin scroll while chat keyboard is open; WKWebView otherwise scrolls
         // the header behind the notch as the viewport pans.
         var inConversationDetail =
@@ -1366,7 +1546,8 @@ function initKeyboardDetection() {
         }
         onResize();
     });
-    onResize();
+    if (isIOS()) onResize();
+    else applyViewport(true);
 
     // Rotating with the keyboard up leaves the layout half-resized.
     window.addEventListener('orientationchange', function() {
@@ -1392,12 +1573,14 @@ function initKeyboardDetection() {
         var el = e.target;
         if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
 
-        if (el.closest('.connections-header, .lxmf-sidebar, .contacts-standalone')) {
+        if (el.closest('.lxmf-sidebar, .ui-pane-search')) {
             return;
         }
 
-        if (el.id === 'lxmf-input' || el.id === 'channel-message-input') {
-            _waitingForKeyboard = _chatMessagesNearBottomForKeyboard();
+        if (_isChatComposerField(el)) {
+            // iOS follows viewport changes directly. Its initial focus resize
+            // can precede keyboard opening, which cleared the old one-shot flag.
+            _waitingForKeyboard = !isIOS() && _chatMessagesNearBottomForKeyboard();
             if (isIOS()) onResize();
             return;
         }
@@ -1426,11 +1609,16 @@ function initKeyboardDetection() {
 
     document.addEventListener('focusout', function(e) {
         var el = e.target;
-        if (el.id === 'lxmf-input' || el.id === 'channel-message-input') {
+        // The settle timer stays: it may still owe the keyboard-closed state.
+        if (_isChatComposerField(el)) {
             _waitingForKeyboard = false;
-            clearTimeout(_keyboardStableTimer);
         }
     });
+}
+
+// A chat composer's own fields: the message, and in Messages its optional title.
+function _isChatComposerField(el) {
+    return !!el && (el.id === 'lxmf-input' || el.id === 'lxmf-title' || el.id === 'channel-message-input');
 }
 
 function initTextareaAutoGrow() {
@@ -1452,157 +1640,59 @@ function initTextareaAutoGrow() {
     });
 }
 
-function _settingsDetailSwipeActive() {
-    return currentView === 'settings' &&
-        typeof isSettingsMobileDetailActive === 'function' &&
-        isSettingsMobileDetailActive();
+// What a back swipe closes, as Back would: an open detail, then the view stack (a conversation,
+// room or game over its list, or a pushed view), then a More destination. Null when there is
+// nothing to close or something sits in front of the page.
+function _backSwipeSurface() {
+    if (!isCompactLayout() || _isMobileNavigationBlocked() || _navTransitioning) return null;
+    if (typeof _isHostGated === 'function' && _isHostGated()) return null;
+    var view = document.getElementById('view-' + currentView);
+    var detail = _activeViewDetail();
+    if (detail) {
+        var pane = document.querySelector(detail.pane);
+        return pane ? { top: pane, under: _splitPaneBeside(pane), commit: function() { detail.close(); } } : null;
+    }
+    var stacked = RS.viewStack && RS.viewStack.depth() > 1 ? RS.viewStack.top() : null;
+    if (stacked) {
+        var pages = RS.viewStack.pages(stacked.viewId);
+        var below = RS.viewStack.below();
+        if (pages && !pages.top) return null;
+        return {
+            top: pages ? pages.top : view,
+            under: pages ? pages.under : document.getElementById('view-' + below.viewId),
+            commit: function() {
+                // As the chat's own swipe did: a selection ends with the conversation.
+                if (stacked.viewId === 'chat-detail' && typeof _clearMessageSelection === 'function') _clearMessageSelection();
+                RS.viewStack.pop({ transition: 'none' });
+            }
+        };
+    }
+    if (view && MORE_VIEWS.indexOf(currentView) !== -1) {
+        return {
+            top: view,
+            under: document.getElementById('view-' + _moreBackTarget().view),
+            commit: function() { _backFromMoreView(false, null, { transition: 'none' }); }
+        };
+    }
+    return null;
 }
 
-function initDrillDownSwipeBack() {
+// The list a phone's detail covers: the kit split's pane beside it.
+function _splitPaneBeside(detail) {
+    var siblings = detail.parentElement ? detail.parentElement.children : [];
+    for (var i = 0; i < siblings.length; i++) {
+        if (siblings[i] !== detail && siblings[i].classList.contains('ui-pane')) return siblings[i];
+    }
+    return null;
+}
+
+// A swipe right from the leading edge, or from anywhere on the page, goes back (see above).
+function initViewDetailSwipeBack() {
     if (!isTouchDevice()) return;
-
-    function _animateOutAndPop() {
-        var viewEl = document.getElementById('view-' + currentView);
-        function _doPop() {
-            if (RS.viewStack.depth() > 1) {
-                RS.viewStack.pop();
-                return;
-            }
-            // Drill-down reached via plain switchView (no push) returns to
-            // the last real bottom-tab, not another More destination.
-            switchView(_lastPrimaryTabView(), { back: true });
-        }
-        if (!viewEl) { _doPop(); return; }
-        viewEl.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
-        viewEl.style.transform = 'translateX(100%)';
-        viewEl.style.opacity = '0';
-        setTimeout(function() {
-            viewEl.style.transition = '';
-            viewEl.style.transform = '';
-            viewEl.style.opacity = '';
-            _doPop();
-        }, 200);
-    }
-
-    RS.gestures.attachSwipe(document, {
-        direction: 'right',
-        edgeZone: RS.gestures.EDGE_ZONE_PX,
-        distanceThreshold: RS.gestures.SWIPE_DISTANCE_DRILLBACK_PX,
-        hapticAt: { commit: 'selection' },
-        skipIf: function(e) {
-            if (!isCompactLayout()) return true;
-            if (_isMobileNavigationBlocked()) return true;
-            if (_navTransitioning) return true;
-            if (e.target.closest('button, a, input, select, .selector-badge')) return true;
-            if (_settingsDetailSwipeActive()) return true;
-            // Fire when something's on the stack OR sitting on a legacy drill-down.
-            if (RS.viewStack.depth() > 1) return false;
-            if (RS.gestures.DRILL_DOWN_VIEWS.indexOf(currentView) !== -1) return false;
-            return true;
-        },
-        onProgress: function(dx) {
-            if (_settingsDetailSwipeActive()) return;
-            var viewEl = document.getElementById('view-' + currentView);
-            if (viewEl && dx > 0) {
-                viewEl.style.transition = 'none';
-                viewEl.style.transform = 'translateX(' + dx + 'px)';
-                viewEl.style.opacity = Math.max(0.3, 1 - dx / RS.gestures.DRAG_DISMISS_OPACITY_DENOM_PX);
-            }
-        },
-        onCommit: _animateOutAndPop,
-        onCancel: function() {
-            if (_settingsDetailSwipeActive()) return;
-            var viewEl = document.getElementById('view-' + currentView);
-            if (viewEl) {
-                viewEl.style.transition = 'transform 0.2s cubic-bezier(0.2, 0, 0, 1), opacity 0.2s ease';
-                viewEl.style.transform = '';
-                viewEl.style.opacity = '';
-                setTimeout(function() { viewEl.style.transition = ''; }, 200);
-            }
-        }
-    });
-}
-
-function initSettingsDetailSwipeBack() {
-    if (!isTouchDevice()) return;
-
-    function _settingsDetailPane() {
-        return document.querySelector('#view-settings .settings-detail-pane');
-    }
-
-    function _resetSettingsDetailPane() {
-        var pane = _settingsDetailPane();
-        if (!pane) return;
-        pane.style.transition = '';
-        pane.style.transform = '';
-        pane.style.opacity = '';
-    }
-
-    RS.gestures.attachSwipe(document, {
-        direction: 'right',
-        distanceThreshold: RS.gestures.SWIPE_DISTANCE_DRILLBACK_PX,
-        hapticAt: { commit: 'selection' },
-        skipIf: function(e) {
-            if (!isCompactLayout()) return true;
-            if (_navTransitioning) return true;
-            if (!_settingsDetailSwipeActive()) return true;
-            if (e.target.closest('button, a, input, select, textarea, .selector-badge, .theme-toggle, .prop-toggle')) return true;
-            return false;
-        },
-        onProgress: function(dx) {
-            var pane = _settingsDetailPane();
-            if (!pane || dx <= 0) return;
-            pane.style.transition = 'none';
-            pane.style.transform = 'translateX(' + dx + 'px)';
-            pane.style.opacity = Math.max(0.35, 1 - dx / RS.gestures.DRAG_DISMISS_OPACITY_DENOM_PX);
-        },
-        onCommit: function() {
-            var pane = _settingsDetailPane();
-            if (!pane) {
-                if (typeof showSettingsMobileSectionIndex === 'function') showSettingsMobileSectionIndex();
-                return;
-            }
-            pane.style.transition = 'transform 0.18s ease, opacity 0.18s ease';
-            pane.style.transform = 'translateX(100%)';
-            pane.style.opacity = '0';
-            setTimeout(function() {
-                _resetSettingsDetailPane();
-                if (typeof showSettingsMobileSectionIndex === 'function') showSettingsMobileSectionIndex();
-            }, 180);
-        },
-        onCancel: function() {
-            var pane = _settingsDetailPane();
-            if (!pane) return;
-            pane.style.transition = 'transform 0.18s cubic-bezier(0.2, 0, 0, 1), opacity 0.18s ease';
-            pane.style.transform = '';
-            pane.style.opacity = '';
-            setTimeout(_resetSettingsDetailPane, 180);
-        }
-    });
-}
-
-function initEdgeSwipeOpenSidebar() {
-    // Dwell-then-swipe gate prevents scroll-flick from the left edge
-    // accidentally opening the sidebar. Mobile uses bottom bar instead.
-    if (isMobile()) return;
-    var sidebar = document.getElementById('sidebar');
-    var overlay = document.getElementById('sidebar-overlay');
-    if (!sidebar) return;
-
-    RS.gestures.attachSwipe(document, {
-        direction: 'right',
-        edgeZone: RS.gestures.EDGE_ZONE_PX,
-        dwellMs: RS.gestures.SWIPE_DWELL_SIDEBAR_OPEN_MS,
-        skipIf: function() {
-            if (isCompactLayout()) return true;
-            if (typeof _isSetupActive === 'function' && _isSetupActive()) return true;
-            return sidebar.classList.contains('open');
-        },
-        hapticAt: { dwellHit: 'light' },
-        onCommit: function() {
-            sidebar.classList.add('open');
-            if (overlay) overlay.classList.add('active');
-        }
+    RS.gestures.attachBackSwipe({
+        resolve: _backSwipeSurface,
+        systemEdges: isAndroid(),
+        hapticAt: { commit: 'selection' }
     });
 }
 
@@ -1615,16 +1705,15 @@ function initTabSwipe() {
         distanceThreshold: RS.gestures.SWIPE_DISTANCE_PX,
         skipIf: function(e) {
             if (!isCompactLayout()) return true;
-            if (typeof _isSetupActive === 'function' && _isSetupActive()) return true;
+            if (typeof _isHostGated === 'function' && _isHostGated()) return true;
             if (_isMobileNavigationBlocked()) return true;
             if (_navTransitioning) return true;
-            if (_settingsDetailSwipeActive()) return true;
+            if (_viewDetailSwipeActive()) return true;
             if (RS.viewStack && typeof RS.viewStack.depth === 'function' && RS.viewStack.depth() > 1) return true;
-            if (MOBILE_TAB_SLOTS.indexOf(_mobileTabSlot(currentView)) === -1) return true;
+            // A Menu destination goes back with the back swipe, not to a neighbouring tab.
+            var slot = _mobileTabSlot(currentView);
+            if (slot === 'menu' || _mobileTabSlots().indexOf(slot) === -1) return true;
             if (e.target.closest('button, a, input, select, .selector-badge')) return true;
-            // Conversation rows own horizontal swipes for message actions. The
-            // document-level tab recognizer must not also navigate tabs.
-            if (e.target.closest('.conv-row, .conv-swipe-delete')) return true;
             // Active chat and game sessions own horizontal gestures.
             var lxmfLayout = document.querySelector('.lxmf-layout');
             if (lxmfLayout && lxmfLayout.classList.contains('view-chat-detail')) return true;
@@ -1635,16 +1724,12 @@ function initTabSwipe() {
             return false;
         },
         onCommit: function(_target, dx) {
-            if (MORE_VIEWS.indexOf(currentView) !== -1 && dx > 0) {
-                haptic('selection');
-                switchView(_lastPrimaryTabView(), { back: true });
-                return;
-            }
-            var currentIdx = MOBILE_TAB_SLOTS.indexOf(_mobileTabSlot(currentView));
+            var slots = _mobileTabSlots();
+            var currentIdx = slots.indexOf(currentView);
             if (currentIdx === -1) return;
             var nextIdx = dx < 0 ? currentIdx + 1 : currentIdx - 1;
-            if (nextIdx < 0 || nextIdx >= MOBILE_TAB_SLOTS.length) return;
-            var targetView = _viewForMobileTabSlot(MOBILE_TAB_SLOTS[nextIdx]);
+            if (nextIdx < 0 || nextIdx >= slots.length) return;
+            var targetView = slots[nextIdx];
             if (!targetView || targetView === currentView) return;
             haptic('selection');
             switchView(targetView);
@@ -1653,12 +1738,23 @@ function initTabSwipe() {
 }
 
 var FIRST_RUN_ANNOUNCE_HINT_KEY = 'ratspeak_first_run';
+var FIRST_RUN_COMPANION_KEY = 'ratspeak_companion_note';
 var _firstRunDismiss = null;
 var _firstRunHintEl = null;
 var _firstRunHintTimer = null;
-var _firstRunHintAutoHiddenThisSession = false;
 var _firstRunAnnounceListenerBound = false;
 var _firstRunHasConfiguredInterface = false;
+// Step 2 of the welcome tour: the tip with its counter, before any connection is up.
+var _firstRunTourPending = false;
+var _firstRunResultTimer = null;
+var FIRST_RUN_ANNOUNCE_ICON = '<svg class="first-run-hint-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+        '<rect x="4" y="16" width="16" height="4.5" rx="2.25"/>' +
+        '<circle cx="12" cy="18.25" r="1.15" fill="currentColor" stroke="none"/>' +
+        '<path d="M12 16v-3"/>' +
+        '<path d="M9.2 12.2a4 4 0 0 1 5.6 0"/>' +
+        '<path d="M6.8 9.4a7.4 7.4 0 0 1 10.4 0"/>' +
+    '</svg>';
+var FIRST_RUN_CHECK_ICON = '<svg class="first-run-hint-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
 function _firstRunHintDone() {
     try { return !!localStorage.getItem(FIRST_RUN_ANNOUNCE_HINT_KEY); } catch (_) { return false; }
@@ -1668,35 +1764,34 @@ function _setFirstRunHintDone() {
     try { localStorage.setItem(FIRST_RUN_ANNOUNCE_HINT_KEY, 'done'); } catch (_) {}
 }
 
-function clearFirstRunAnnounceHintDone() {
-    try { localStorage.removeItem(FIRST_RUN_ANNOUNCE_HINT_KEY); } catch (_) {}
-    _firstRunHintAutoHiddenThisSession = false;
+function _firstRunCompanionDone() {
+    try { return !!localStorage.getItem(FIRST_RUN_COMPANION_KEY); } catch (_) { return false; }
 }
 
-function _firstRunMobileEligible() {
+function _setFirstRunCompanionDone() {
+    try { localStorage.setItem(FIRST_RUN_COMPANION_KEY, 'done'); } catch (_) {}
+}
+
+// Phones point at the bottom bar; desktops at Home's Announce button.
+function _firstRunMobileLayout() {
     if (window.__RATSPEAK_DESKTOP__) return false;
     if (window.__RATSPEAK_MOBILE__ === true) return true;
     return typeof isMobile === 'function' && isMobile();
 }
 
-function _firstRunInterfaceEnabled(entry) {
-    if (!entry || typeof entry !== 'object') return false;
-    var enabled = entry.enabled;
-    if (enabled === undefined || enabled === null) return true;
-    return !/^(false|no|0)$/i.test(String(enabled).trim());
+// Connections set up and switched on, from network_status: servers, radios, and Local Network.
+function _firstRunConfiguredInterfaceCount(status) {
+    if (!status || !Array.isArray(status.ways)) return 0;
+    return status.ways.reduce(function(count, way) {
+        if (!way || way.kind === 'ble' || !Array.isArray(way.items)) return count;
+        return count + way.items.filter(function(item) { return item && item.state !== 'off'; }).length;
+    }, 0);
 }
 
-function _firstRunConfiguredInterfaceCount(data) {
-    if (!data || typeof data !== 'object') return 0;
-    return ['rnode', 'auto', 'tcp_client', 'tcp_server', 'backbone_client', 'backbone_server']
-        .reduce(function(count, group) {
-            var entries = Array.isArray(data[group]) ? data[group] : [];
-            return count + entries.filter(_firstRunInterfaceEnabled).length;
-        }, 0);
-}
-
-function updateFirstRunInterfaceHintGate(data) {
-    _firstRunHasConfiguredInterface = _firstRunConfiguredInterfaceCount(data) > 0;
+// The first-run tip and Channels both wait for a connection that is set up.
+function updateFirstRunInterfaceHintGate(status) {
+    _firstRunHasConfiguredInterface = _firstRunConfiguredInterfaceCount(status) > 0;
+    if (typeof channelsNetworkChanged === 'function') channelsNetworkChanged();
     if (_firstRunHasConfiguredInterface &&
             typeof _anyInterfaceOnline !== 'undefined' &&
             _anyInterfaceOnline === true &&
@@ -1705,75 +1800,310 @@ function updateFirstRunInterfaceHintGate(data) {
     }
 }
 
-function _firstRunAnnounceHintEligible() {
-    if (_firstRunHintDone() || _firstRunHintEl || _firstRunHintAutoHiddenThisSession) return false;
-    if (!_firstRunMobileEligible()) return false;
-    if (typeof _isSetupActive === 'function' && _isSetupActive()) return false;
-    if (_firstRunHasConfiguredInterface !== true) return false;
-    if (typeof _anyInterfaceOnline === 'undefined' || _anyInterfaceOnline !== true) return false;
-
-    var bar = document.querySelector('.bottom-bar');
-    if (!bar) return false;
-    var style = getComputedStyle(bar);
-    return style.display !== 'none' &&
-        style.visibility !== 'hidden' &&
-        style.opacity !== '0' &&
-        style.pointerEvents !== 'none';
+function _firstRunVisible(el) {
+    if (!el) return false;
+    var style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' ||
+        style.opacity === '0' || style.pointerEvents === 'none') return false;
+    // Inside a hidden view it keeps its own style but has no box on screen.
+    var rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight;
 }
 
-function showFirstRunTooltip() {
-    if (!_firstRunAnnounceHintEligible()) return false;
+function _firstRunAnchor() {
+    if (_firstRunMobileLayout()) {
+        var bar = document.getElementById('bottom-bar');
+        return _firstRunVisible(bar) ? { el: bar, below: false } : null;
+    }
+    if (typeof currentView !== 'undefined' && currentView !== 'dashboard') return null;
+    var button = document.getElementById('dash-announce');
+    return _firstRunVisible(button) ? { el: button, below: true } : null;
+}
 
+function _firstRunAnnounceHintEligible() {
+    if (_firstRunHintDone() || _firstRunHintEl) return false;
+    if (typeof _isHostGated === 'function' && _isHostGated()) return false;
+    if (!_firstRunTourPending) {
+        // Passive: once the first connection is up.
+        if (_firstRunHasConfiguredInterface !== true) return false;
+        if (typeof _anyInterfaceOnline === 'undefined' || _anyInterfaceOnline !== true) return false;
+    }
+    return !!_firstRunAnchor();
+}
+
+function _firstRunAutoAnnounceText(seconds) {
+    seconds = Number(seconds);
+    if (!isFinite(seconds) || seconds < 0) return '';
+    if (seconds === 0) return 'Automatic announcing is off.';
+    var minutes = Math.round(seconds / 60);
+    if (minutes < 60) return 'Ratspeak also announces every ' + minutes + ' minutes.';
+    var hours = Math.round(minutes / 60);
+    return hours === 1 ? 'Ratspeak also announces every hour.' : 'Ratspeak also announces every ' + hours + ' hours.';
+}
+
+function _firstRunSay(text) {
+    var live = document.getElementById('first-run-hint-status');
+    if (live) live.textContent = text || '';
+}
+
+function _firstRunPlace(hint, anchor) {
+    // A desktop note with nothing to point at centres on the content, not the window.
+    if (!anchor && !(typeof isMobile === 'function' && isMobile())) {
+        var main = document.querySelector('.main-content');
+        if (main) {
+            var area = main.getBoundingClientRect();
+            hint.style.left = Math.round(area.left + area.width / 2) + 'px';
+            hint.style.bottom = 'calc(var(--space-12) + var(--sab))';
+        }
+        return;
+    }
+    if (!anchor || !(anchor.below || anchor.above)) return;
+    hint.classList.add(anchor.below ? 'first-run-hint--below' : 'first-run-hint--above');
+    var rect = anchor.el.getBoundingClientRect();
+    var width = hint.offsetWidth || 320;
+    var left = Math.max(16, Math.min(rect.left, window.innerWidth - width - 16));
+    if (anchor.below) hint.style.top = Math.round(rect.bottom + 12) + 'px';
+    else hint.style.bottom = Math.round(window.innerHeight - rect.top + 12) + 'px';
+    hint.style.left = Math.round(left) + 'px';
+    hint.style.setProperty('--first-run-arrow-x', Math.round(Math.max(16, rect.left - left + rect.width / 2)) + 'px');
+}
+
+// One tip at a time: the announce coach mark, or the companion note (a note, even when it points).
+function _firstRunShow(opts) {
     var hint = document.createElement('div');
-    hint.className = 'first-run-hint';
-    hint.innerHTML = '<span class="first-run-hint-icon" aria-hidden="true"><svg class="first-run-hint-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
-            '<rect x="4" y="16" width="16" height="4.5" rx="2.25"/>' +
-            '<circle cx="12" cy="18.25" r="1.15" fill="currentColor" stroke="none"/>' +
-            '<path d="M12 16v-3"/>' +
-            '<path d="M9.2 12.2a4 4 0 0 1 5.6 0"/>' +
-            '<path d="M6.8 9.4a7.4 7.4 0 0 1 10.4 0"/>' +
-        '</svg></span>' +
-        '<span class="first-run-hint-text">Tap and hold to announce</span>';
+    hint.className = 'first-run-hint first-run-hint--coach' + (opts.anchor && !opts.note ? '' : ' first-run-hint--note');
+    hint.setAttribute('role', 'region');
+    hint.setAttribute('aria-label', opts.label);
+    hint.innerHTML = '<span class="first-run-hint-icon" aria-hidden="true">' + (opts.icon || FIRST_RUN_ANNOUNCE_ICON) + '</span>' +
+        '<span class="first-run-hint-body">' +
+            (opts.counter ? '<span class="first-run-hint-counter">' + opts.counter + '</span>' : '') +
+            '<span class="first-run-hint-text"></span>' +
+            '<span class="first-run-hint-sub"></span>' +
+            '<span class="first-run-hint-actions"></span>' +
+        '</span>';
+    hint.querySelector('.first-run-hint-text').textContent = opts.line1;
+    hint.querySelector('.first-run-hint-sub').textContent = opts.line2 || '';
+    var actions = hint.querySelector('.first-run-hint-actions');
+    (opts.actions || []).forEach(function(action) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ui-btn ui-btn--quiet ui-btn--sm';
+        btn.textContent = action.label;
+        btn.dataset.firstRunAction = action.id;
+        btn.addEventListener('click', function(event) {
+            event.stopPropagation();
+            action.run();
+        });
+        actions.appendChild(btn);
+    });
     document.body.appendChild(hint);
+    _firstRunPlace(hint, opts.anchor);
     _firstRunHintEl = hint;
-
-    // Double-rAF so the initial-state paint happens before transition.
+    _firstRunSay(opts.line1 + ' ' + (opts.line2 || ''));
     requestAnimationFrame(function() {
         requestAnimationFrame(function() { hint.classList.add('visible'); });
     });
 
     var dismissed = false;
-    function dismiss(opts) {
+    function dismiss(dismissOpts) {
         if (dismissed) return;
-        opts = opts || {};
+        dismissOpts = dismissOpts || {};
         dismissed = true;
         _firstRunDismiss = null;
-        _firstRunHintEl = null;
-        if (_firstRunHintTimer) {
-            clearTimeout(_firstRunHintTimer);
-            _firstRunHintTimer = null;
-        }
-        if (opts.persist) _setFirstRunHintDone();
-        if (opts.auto) _firstRunHintAutoHiddenThisSession = true;
+        if (_firstRunHintEl === hint) _firstRunHintEl = null;
+        clearTimeout(_firstRunResultTimer);
+        _firstRunResultTimer = null;
+        if (dismissOpts.persist && opts.onDone) opts.onDone();
         hint.classList.add('dismissing');
         hint.classList.remove('visible');
         setTimeout(function() { hint.remove(); }, 400);
+        if (dismissOpts.persist && opts.then) setTimeout(opts.then, 1500);
     }
-
     _firstRunDismiss = dismiss;
-    hint.addEventListener('click', function() { dismiss({ persist: true }); });
-    _firstRunHintTimer = setTimeout(function() {
-        if (_firstRunDismiss) _firstRunDismiss({ auto: true });
-    }, 7000);
+    return hint;
+}
+
+function _firstRunSetLines(line1, line2) {
+    if (!_firstRunHintEl) return;
+    _firstRunHintEl.querySelector('.first-run-hint-text').textContent = line1;
+    _firstRunHintEl.querySelector('.first-run-hint-sub').textContent = line2 || '';
+    _firstRunSay(line1 + ' ' + (line2 || ''));
+}
+
+function showFirstRunTooltip() {
+    if (RS.isWeb && RS.isWeb()) return false;
+    if (!_firstRunAnnounceHintEligible()) return false;
+    var anchor = _firstRunAnchor();
+    var mobile = !anchor.below;
+    var tour = _firstRunTourPending;
+    var line2 = 'Announcing shares your name and Ratspeak address, so people can find you and message you.';
+    var actions = [];
+    if (mobile) {
+        actions.push({ id: 'announce', label: 'Announce now', run: function() {
+            if (typeof _pendingAnnounceOrigin !== 'undefined' && _firstRunHintEl) {
+                var icon = _firstRunHintEl.querySelector('.first-run-hint-icon').getBoundingClientRect();
+                _pendingAnnounceOrigin = { el: document.body, cx: icon.left + icon.width / 2, cy: icon.top + icon.height / 2, t: Date.now() };
+            }
+            // A refusal reports itself to the tip (settings.js tryTriggerAnnounce).
+            if (typeof tryTriggerAnnounce === 'function') tryTriggerAnnounce();
+        } });
+    }
+    actions.push({ id: 'done', label: 'Got it', run: function() {
+        _firstRunTourPending = false;
+        if (_firstRunDismiss) _firstRunDismiss({ persist: true });
+    } });
+    var base = {
+        label: 'Announce tip',
+        anchor: anchor,
+        counter: tour ? '2 of 2' : '',
+        line1: mobile ? 'Tap and hold the bottom bar to announce' : 'Click Announce to let people find you',
+        line2: line2,
+        actions: actions,
+        onDone: _setFirstRunHintDone,
+        then: _firstRunShowCompanionLater
+    };
+    _firstRunShow(base);
+    RS.invoke('api_app_settings').then(function(settings) {
+        var auto = _firstRunAutoAnnounceText(settings && settings.auto_announce_interval);
+        var sub = _firstRunHintEl && _firstRunHintEl.querySelector('.first-run-hint-sub');
+        if (auto && sub && sub.textContent === line2) sub.textContent = line2 + ' ' + auto;
+    }).catch(function() {});
     return true;
 }
 
+// A refused tap: no connection yet, or announced a moment ago.
+function _firstRunAnnounceRefused() {
+    if (typeof _anyInterfaceOnline !== 'undefined' && _anyInterfaceOnline === false) {
+        _firstRunResult({ success: false, error: 'no_interfaces' });
+    } else {
+        _firstRunResult({ success: false, error: 'cooldown' });
+    }
+}
+
+function _firstRunResult(data) {
+    if (!_firstRunHintEl || !_firstRunHintEl.classList.contains('first-run-hint--coach') ||
+            _firstRunHintEl.classList.contains('first-run-hint--note')) return;
+    var hint = _firstRunHintEl;
+    clearTimeout(_firstRunResultTimer);
+    var line1 = hint.querySelector('.first-run-hint-text').dataset.original || hint.querySelector('.first-run-hint-text').textContent;
+    var line2 = hint.querySelector('.first-run-hint-sub').dataset.original || hint.querySelector('.first-run-hint-sub').textContent;
+    hint.querySelector('.first-run-hint-text').dataset.original = line1;
+    hint.querySelector('.first-run-hint-sub').dataset.original = line2;
+    function revertAfter(ms) {
+        _firstRunResultTimer = setTimeout(function() {
+            if (_firstRunHintEl === hint) _firstRunSetLines(line1, line2);
+        }, ms);
+    }
+    if (data && data.success) {
+        _firstRunTourPending = false;
+        hint.querySelector('.first-run-hint-icon').innerHTML = FIRST_RUN_CHECK_ICON;
+        hint.classList.add('first-run-hint--success');
+        _firstRunSetLines('Your announce is on its way.', 'People on the network can now find you.');
+        _setFirstRunHintDone();
+        _firstRunResultTimer = setTimeout(function() {
+            if (_firstRunDismiss && _firstRunHintEl === hint) _firstRunDismiss({ persist: true });
+        }, 4000);
+        return;
+    }
+    var error = data && data.error;
+    if (error === 'no_interfaces') {
+        _firstRunSetLines('Connect to a server first.', '');
+        var actions = hint.querySelector('.first-run-hint-actions');
+        if (actions && !actions.querySelector('[data-first-run-action="connect"]')) {
+            var connect = document.createElement('button');
+            connect.type = 'button';
+            connect.className = 'ui-btn ui-btn--quiet ui-btn--sm';
+            connect.textContent = 'Connect';
+            connect.dataset.firstRunAction = 'connect';
+            connect.addEventListener('click', function(event) {
+                event.stopPropagation();
+                if (RS.welcome && RS.welcome.replay) RS.welcome.replay();
+            });
+            actions.insertBefore(connect, actions.firstChild);
+        }
+    } else if (error === 'cooldown') {
+        _firstRunSetLines('You just announced. Try again in a few seconds.', '');
+        revertAfter(3000);
+    } else if (error === 'not_ready') {
+        _firstRunSetLines('Ratspeak is still starting. Try again in a moment.', '');
+        revertAfter(3000);
+    } else {
+        _firstRunSetLines((data && data.message) || 'Couldn’t announce. Try again.', '');
+        revertAfter(4000);
+    }
+}
+
 function scheduleFirstRunTooltip(delayMs) {
-    if (_firstRunHintTimer || _firstRunHintDone() || _firstRunHintAutoHiddenThisSession) return;
+    if (RS.isWeb && RS.isWeb()) return;
+    if (_firstRunHintTimer || _firstRunHintDone()) return;
     _firstRunHintTimer = setTimeout(function() {
         _firstRunHintTimer = null;
         showFirstRunTooltip();
     }, delayMs || 0);
+}
+
+// The tip goes with its anchor and comes back on the anchor's next visit.
+function _firstRunViewChanged() {
+    if (_firstRunHintEl && !_firstRunHintEl.classList.contains('first-run-hint--note') && !_firstRunAnchor()) {
+        if (_firstRunDismiss) _firstRunDismiss();
+        return;
+    }
+    if (!_firstRunHintEl) scheduleFirstRunTooltip(300);
+}
+
+// Where your connections are switched, said once: your name in the sidebar, or the Menu tab on a phone.
+function _firstRunCompanionCompact() {
+    return typeof isCompactLayout === 'function' && isCompactLayout();
+}
+function _firstRunCompanionLine() {
+    return _firstRunCompanionCompact()
+        ? 'Find them in Menu, under Ratspeak Core.'
+        : 'Turn them on and off from your name, bottom left.';
+}
+function _firstRunCompanionAnchor() {
+    var trigger = _firstRunCompanionCompact() ? document.getElementById('bb-menu') : RS.netShell ? RS.netShell.trigger() : null;
+    if (!trigger || !_firstRunVisible(trigger)) return null;
+    return { el: trigger, above: true };
+}
+
+function showFirstRunCompanionNote() {
+    if (RS.isWeb && RS.isWeb()) return false;
+    if (_firstRunCompanionDone() || _firstRunHintEl) return false;
+    if (typeof _isHostGated === 'function' && _isHostGated()) return false;
+    var anchor = _firstRunCompanionAnchor();
+    // On a phone it points at the Menu tab, so it waits for a view that shows it.
+    if (!anchor && _firstRunCompanionCompact()) {
+        setTimeout(showFirstRunCompanionNote, 1000);
+        return true;
+    }
+    var tourDone = (function() {
+        try { return localStorage.getItem('ratspeak_welcome_tour') === 'done'; } catch (_) { return false; }
+    })();
+    var actions = [{ id: 'done', label: 'Got it', run: function() {
+        if (_firstRunDismiss) _firstRunDismiss({ persist: true });
+    } }];
+    if (!tourDone && RS.welcome && RS.welcome.replay) {
+        actions.push({ id: 'tour', label: 'Take the tour', run: function() {
+            if (_firstRunDismiss) _firstRunDismiss({ persist: true });
+            RS.welcome.replay();
+        } });
+    }
+    _firstRunShow({
+        label: 'Your connections',
+        icon: '<svg class="first-run-hint-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>',
+        line1: 'Your connections live here',
+        line2: _firstRunCompanionLine(),
+        anchor: anchor,
+        note: true,
+        actions: actions,
+        onDone: _setFirstRunCompanionDone,
+        then: function() { scheduleFirstRunTooltip(600); }
+    });
+    return true;
+}
+
+function _firstRunShowCompanionLater() {
+    if (!_firstRunCompanionDone()) setTimeout(showFirstRunCompanionNote, 0);
 }
 
 function bindFirstRunAnnounceListener() {
@@ -1781,15 +2111,70 @@ function bindFirstRunAnnounceListener() {
     _firstRunAnnounceListenerBound = true;
     window.addEventListener('ratspeak-manual-announce-result', function(event) {
         var data = event && event.detail;
-        if (!data || !data.success || _firstRunHintDone()) return;
-        _setFirstRunHintDone();
-        if (_firstRunDismiss) _firstRunDismiss();
+        if (!data) return;
+        if (_firstRunHintEl) {
+            _firstRunResult(data);
+            return;
+        }
+        if (data.success && !_firstRunHintDone()) _setFirstRunHintDone();
     });
 }
 
+window.RS = window.RS || {};
+RS.firstRun = {
+    // The tour's step 2: the tip with its counter, even before a connection is up.
+    startTour: function() {
+        _firstRunTourPending = true;
+        try { localStorage.removeItem(FIRST_RUN_ANNOUNCE_HINT_KEY); } catch (_) {}
+        if (_firstRunDismiss) _firstRunDismiss();
+        scheduleFirstRunTooltip(600);
+    },
+    // Skipped, restored elsewhere, or upgraded: the companion note, then the passive tip.
+    afterTour: function() {
+        setTimeout(function() {
+            if (!showFirstRunCompanionNote()) scheduleFirstRunTooltip(600);
+        }, 600);
+    },
+    // The announce result belongs to the tip while it shows.
+    showing: function() {
+        return !!(_firstRunHintEl && !_firstRunHintEl.classList.contains('first-run-hint--note'));
+    },
+    autoAnnounceText: _firstRunAutoAnnounceText,
+    companionLine: _firstRunCompanionLine
+};
+
+// The phone's top inset takes the colour of the surface beneath it. Named here, not through
+// :has(): iOS 27 WebKit keeps a :has() match from the previous view.
+function initTopInsetSurface() {
+    var layout = document.querySelector('.app-layout');
+    var main = document.querySelector('.main-content');
+    if (!layout || !main || typeof MutationObserver !== 'function') return;
+    var pending = false;
+    function update() {
+        pending = false;
+        var view = main.querySelector('.view.active');
+        var surface = 'page';
+        if (view && view.querySelector('.ui-split > .ui-detail.is-open')) surface = 'panel';
+        else if (view && view.querySelector('.ui-split > .ui-pane')) surface = 'workspace';
+        if (layout.dataset.topSurface !== surface) layout.dataset.topSurface = surface;
+    }
+    new MutationObserver(function() {
+        if (pending) return;
+        pending = true;
+        (window.requestAnimationFrame || setTimeout)(update);
+    }).observe(main, { subtree: true, attributes: true, attributeFilter: ['class'] });
+    update();
+}
+
 document.addEventListener('DOMContentLoaded', function() {
+    // Native mobile routes Home to Peers at every width, so wide sidebars (iPad, iPhone Duo) omit it.
+    if (isTauriMobile()) document.documentElement.dataset.nativeMobile = 'true';
     var initialView = _resolveInitialView();
-    document.querySelectorAll('.nav-item').forEach(function(item) {
+    // Destinations whose screen is not in this build stay out of the navigation.
+    document.querySelectorAll('#sidebar [data-view], #bottom-sheet [data-view], #bottom-bar [data-view]').forEach(function(item) {
+        if (!document.getElementById('view-' + item.dataset.view)) item.hidden = true;
+    });
+    document.querySelectorAll('#sidebar .ui-nav-item[data-view]').forEach(function(item) {
         item.addEventListener('click', function(e) {
             e.preventDefault();
             switchView(this.dataset.view);
@@ -1797,54 +2182,23 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     initSidebarCollapse();
-    initMobileSidebar();
     initBottomBar();
+    initShellHeads();
     initBottomSheet();
-    initSidebarCloseBtn();
-    initSidebarSwipe();
     initKeyboardDetection();
     initTextareaAutoGrow();
     RS.gestures.attachRipple(document, {
         selectors: RS.gestures.RIPPLE_SELECTORS,
         hapticOnTap: 'light'
     });
-    initDrillDownSwipeBack();
-    initSettingsDetailSwipeBack();
-    initEdgeSwipeOpenSidebar();
+    initViewDetailSwipeBack();
     initTabSwipe();
-
-    [
-        { id: 'bottom-sheet', overlayId: 'bottom-sheet-overlay', closeFn: function() {
-            var s = document.getElementById('bottom-sheet');
-            var o = document.getElementById('bottom-sheet-overlay');
-            if (s) s.classList.remove('open');
-            if (o) o.classList.remove('active');
-        } },
-        { id: 'conn-detail-sheet', overlayId: 'conn-detail-sheet-overlay', closeFn: function() {
-            if (typeof closeConnectionDetailSheet === 'function') closeConnectionDetailSheet();
-        } },
-        { id: 'conn-sort-sheet', overlayId: 'conn-sort-sheet-overlay', closeFn: function() {
-            if (typeof closeSortSheet === 'function') closeSortSheet();
-        } },
-        { id: 'fab-contact-picker-sheet', overlayId: 'fab-contact-picker-overlay', closeFn: function() {
-            if (typeof closeFabContactPicker === 'function') closeFabContactPicker();
-        } },
-        { id: 'iface-action-sheet', overlayId: 'iface-action-overlay', closeFn: function() {
-            if (typeof closeInterfaceActionSheet === 'function') closeInterfaceActionSheet();
-        } }
-    ].forEach(function(cfg) {
-        initSheetSwipeDismiss(cfg.id, cfg.overlayId, cfg.closeFn);
-    });
 
     bindFirstRunAnnounceListener();
     // Delay so initial layout settles; actual display waits for an online interface.
     scheduleFirstRunTooltip(2000);
 
-    if (typeof needsSetup !== 'undefined' && needsSetup) {
-        _initHistoryNavigation();
-        return;
-    }
-
+    initTopInsetSurface();
     switchView(initialView);
     _initHistoryNavigation();
 
